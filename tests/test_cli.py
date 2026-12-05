@@ -267,3 +267,77 @@ class TestCLIEndToEnd(unittest.TestCase):
         self.assertIn("patchlens", proc.stdout)
         self.assertIn("doctor", proc.stdout)
         self.assertIn("hook", proc.stdout)
+
+    def test_large_diff_not_truncated_before_static_rules_and_pr_excludes_main_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            db_path = root / "history.db"
+            self._init_repo(repo)
+
+            with _clean_env({"PATCHLENS_DB": str(db_path)}), _chdir(repo):
+                # Large diff >60KB (max_diff_chars set to 500) must still run static rules on trailing files
+                (repo / ".patchlens.json").write_text(
+                    json.dumps(
+                        {
+                            "max_diff_chars": 500,
+                            "custom_rules": [
+                                {"id": "custom-rule", "pattern": r"FORBIDDEN", "severity": "medium"}
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (repo / "a_big.txt").write_text(("big line padding\n" * 60), encoding="utf-8")
+                (repo / "z_secret.py").write_text(
+                    'KEY = "xai-1234567890abcdefghijklmnop"\neval(user_input)\n',
+                    encoding="utf-8",
+                )
+                _git(repo, "add", "a_big.txt", "z_secret.py")
+
+                out_large = io.StringIO()
+                with contextlib.redirect_stdout(out_large):
+                    rc = cli.main(["review", "--staged", "--offline", "--format", "json"])
+                self.assertEqual(rc, 0)
+                data = json.loads(out_large.getvalue())
+                rule_ids = {f["rule_id"] for f in data["heuristic_findings"]}
+                self.assertIn("secret-key", rule_ids)
+                self.assertIn("dangerous-eval", rule_ids)
+
+                # Saved DB record must NOT store raw secret key plaintext
+                db_bytes = db_path.read_bytes()
+                self.assertNotIn(b"xai-1234567890abcdefghijklmnop", db_bytes)
+
+                # Custom rule inspectable via --show and zsh completion includes '--'
+                out_rule = io.StringIO()
+                with contextlib.redirect_stdout(out_rule):
+                    self.assertEqual(cli.main(["rules", "--show", "custom-rule", "--no-color"]), 0)
+                self.assertIn("FORBIDDEN", out_rule.getvalue())
+
+                out_zsh = io.StringIO()
+                with contextlib.redirect_stdout(out_zsh):
+                    self.assertEqual(cli.main(["completions", "zsh"]), 0)
+                self.assertIn("_values 'flags' -- ", out_zsh.getvalue())
+
+                # PR commit list must NOT include unrelated commits pushed to main after branch point
+                (repo / "a_big.txt").unlink()
+                (repo / "z_secret.py").unlink()
+                _git(repo, "reset")
+                _git(repo, "checkout", "-b", "feat/clean")
+                (repo / "feat.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+                _git(repo, "add", "feat.py")
+                _git(repo, "commit", "-m", "feat: feature change")
+
+                _git(repo, "checkout", "main")
+                (repo / "main_only.txt").write_text("unrelated main commit\n", encoding="utf-8")
+                _git(repo, "add", "main_only.txt")
+                _git(repo, "commit", "-m", "chore: unrelated main commit")
+
+                _git(repo, "checkout", "feat/clean")
+                out_pr = io.StringIO()
+                with contextlib.redirect_stdout(out_pr):
+                    self.assertEqual(cli.main(["pr", "--base", "main", "--offline"]), 0)
+                pr_text = out_pr.getvalue()
+                self.assertIn("feat: feature change", pr_text)
+                self.assertNotIn("unrelated main commit", pr_text)

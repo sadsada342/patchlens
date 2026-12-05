@@ -129,3 +129,80 @@ class TestReleaseWatcherAndInteractive(unittest.TestCase):
             self.assertIn("patchlens: ignore[dangerous-eval]", disk_text)
             self.assertNotIn("breakpoint()", disk_text)
             self.assertTrue((repo / ".patchlens-baseline.json").is_file())
+
+    def test_triage_deletion_offset_merge_ignore_and_release_to_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_repo(repo)
+            (repo / "mod.py").write_text("def api(a):\n    return a\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: initial")
+
+            # Single-commit release without tags must succeed cleanly
+            single_summary = collect_release_summary(repo)
+            self.assertEqual(single_summary.from_ref, "root")
+
+            # Tag v0.1.0, break api() in v0.2.0, then restore in HEAD: release --from v0.1.0 --to v0.2.0 must see v0.2.0
+            _git(repo, "tag", "v0.1.0")
+            (repo / "mod.py").write_text("def api(a, b):\n    return a + b\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat!: add b")
+            _git(repo, "tag", "v0.2.0")
+            (repo / "mod.py").write_text("def api(a):\n    return a\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "fix: revert b")
+
+            rel = collect_release_summary(repo, from_ref="v0.1.0", to_ref="v0.2.0")
+            self.assertTrue(any(s.kind == "signature-changed" for s in rel.signals))
+
+            # Triage: breakpoint() at line 2 removed via [f], bare except: shifted from line 4 -> line 3 gets [i]
+            (repo / "triage_mod.py").write_text(
+                "def work():\n    breakpoint()\n    try:\n        except_dummy = 1\n    except:\n        return 1\n",
+                encoding="utf-8",
+            )
+            parsed = parse_unified_diff(get_git_diff(repo))
+            raw_untracked = "\n".join(
+                [
+                    "diff --git a/triage_mod.py b/triage_mod.py",
+                    "new file mode 100644",
+                    "--- /dev/null",
+                    "+++ b/triage_mod.py",
+                    "@@ -0,0 +1,6 @@",
+                    "+def work():",
+                    "+    breakpoint()",
+                    "+    try:",
+                    "+        eval('x')",
+                    "+    except:",
+                    "+        return 1",
+                ]
+            )
+            (repo / "triage_mod.py").write_text(
+                "def work():\n    breakpoint()\n    try:\n        eval('x')\n    except:\n        return 1\n",
+                encoding="utf-8",
+            )
+            heur = analyze_diff(parse_unified_diff(raw_untracked))
+            # Order from security + quality: eval (line 4), breakpoint (line 2), except (line 5)
+            # Test explicit order where breakpoint runs before bare-except
+            heur.findings.sort(key=lambda f: f.line or 0)
+            answers = iter(["f", "i", "i"])
+            run_triage(
+                repo,
+                parse_unified_diff(raw_untracked),
+                heur,
+                load_config(cwd=repo),
+                input_fn=lambda _p: next(answers, "q"),
+                output_fn=lambda _m: None,
+            )
+            after_lines = (repo / "triage_mod.py").read_text(encoding="utf-8").splitlines()
+            self.assertIn("patchlens: ignore[dangerous-eval]", after_lines[2])
+            self.assertIn("patchlens: ignore[bare-except]", after_lines[3])
+            self.assertEqual(after_lines[4].strip(), "return 1")
+
+            # Setup from subdir targets repo root and prompts before overwriting
+            sub = repo / "sub"
+            sub.mkdir()
+            (repo / ".patchlens.json").write_text('{"lang": "zh-TW"}\n', encoding="utf-8")
+            wiz_decline = iter(["n"])
+            kept = run_setup_wizard(sub, input_fn=lambda _p: next(wiz_decline), output_fn=lambda _m: None)
+            self.assertEqual(kept.resolve(), (repo / ".patchlens.json").resolve())
+            self.assertIn("zh-TW", kept.read_text(encoding="utf-8"))

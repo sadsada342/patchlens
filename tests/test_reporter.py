@@ -123,3 +123,50 @@ class TestReporter(unittest.TestCase):
         )
         self.assertIn("Total reviews: 4", stats_txt)
         self.assertIn("dangerous-eval", stats_txt)
+
+    def test_github_annotations_escape_property_delimiters(self) -> None:
+        parsed = parse_unified_diff(
+            "\n".join(
+                [
+                    "diff --git a/a.py b/a.py",
+                    "--- a/a.py",
+                    "+++ b/a.py",
+                    "@@ -1 +1,2 @@",
+                    " x = 1",
+                    "+eval(x)",
+                ]
+            )
+        )
+        heur = analyze_diff(parsed)
+        heur.findings[0].file_path = "dir,name:v1%0A\n::stop-commands::x"
+        heur.findings[0].rule_id = "rule,id:x\n::error::y"
+        llm_res = LLMReviewResult(
+            summary="ok",
+            comments=[
+                ReviewComment(
+                    severity="high",
+                    file_path="b.py\n::add-mask::secret",
+                    line=2,
+                    issue="bad",
+                    suggestion="",
+                )
+            ],
+            model="m",
+        )
+        bundle = ReviewBundle(
+            repo_path="/r",
+            branch="main",
+            diff_target="staged",
+            mode="llm",
+            model="m",
+            created_at="2026-01-01T00:00:00+00:00",
+            parsed_diff=parsed,
+            heuristics=heur,
+            llm_review=llm_res,
+            risk_level="HIGH",
+        )
+        gh = render_report(bundle, fmt="github")
+        for line in gh.splitlines():
+            self.assertTrue(line.startswith("::"), f"unexpected injected command line: {line!r}")
+        self.assertIn("dir%2Cname%3Av1%250A%0A%3A%3Astop-commands%3A%3Ax", gh)
+        self.assertIn("b.py%0A%3A%3Aadd-mask%3A%3Asecret", gh)
