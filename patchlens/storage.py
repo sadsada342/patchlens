@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,26 @@ CREATE TABLE IF NOT EXISTS reviews (
     summary TEXT NOT NULL,
     findings_json TEXT NOT NULL,
     llm_comments_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    diff_target TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    line INTEGER,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_reviews (
+    repo_path TEXT NOT NULL,
+    diff_target TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    reviewed INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo_path, diff_target, file_path)
 );
 """
 
@@ -239,3 +260,86 @@ class HistoryStore:
             total_deletions=total_del,
             top_rules=top_rules,
         )
+
+    def add_note(
+        self,
+        *,
+        repo_path: str,
+        diff_target: str,
+        file_path: str,
+        line: int | None,
+        body: str,
+        author: str = "you",
+    ) -> int:
+        created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(self._connect()) as conn:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO review_notes (created_at, repo_path, diff_target, file_path, line, author, body)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (created_at, repo_path, diff_target, file_path, line, author, body),
+                )
+                return int(cursor.lastrowid)
+
+    def list_notes(self, *, repo_path: str, diff_target: str | None = None) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if diff_target:
+                rows = conn.execute(
+                    "SELECT * FROM review_notes WHERE repo_path = ? AND diff_target = ? ORDER BY id ASC",
+                    (repo_path, diff_target),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM review_notes WHERE repo_path = ? ORDER BY id ASC",
+                    (repo_path,),
+                ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "created_at": str(r["created_at"]),
+                "repo_path": str(r["repo_path"]),
+                "diff_target": str(r["diff_target"]),
+                "file_path": str(r["file_path"]),
+                "line": int(r["line"]) if r["line"] is not None else None,
+                "author": str(r["author"]),
+                "body": str(r["body"]),
+            }
+            for r in rows
+        ]
+
+    def delete_note(self, note_id: int) -> bool:
+        with closing(self._connect()) as conn:
+            with conn:
+                cursor = conn.execute("DELETE FROM review_notes WHERE id = ?", (note_id,))
+                return cursor.rowcount > 0
+
+    def set_file_reviewed(
+        self,
+        *,
+        repo_path: str,
+        diff_target: str,
+        file_path: str,
+        reviewed: bool,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO file_reviews (repo_path, diff_target, file_path, reviewed, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(repo_path, diff_target, file_path)
+                    DO UPDATE SET reviewed = excluded.reviewed, updated_at = excluded.updated_at
+                    """,
+                    (repo_path, diff_target, file_path, 1 if reviewed else 0, now),
+                )
+
+    def get_reviewed_files(self, *, repo_path: str, diff_target: str) -> set[str]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT file_path FROM file_reviews WHERE repo_path = ? AND diff_target = ? AND reviewed = 1",
+                (repo_path, diff_target),
+            ).fetchall()
+        return {str(r["file_path"]) for r in rows}

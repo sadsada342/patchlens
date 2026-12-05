@@ -11,6 +11,7 @@ import urllib.request
 from patchlens import __version__
 from patchlens.config import Config
 from patchlens.heuristics import Finding, Severity
+from patchlens.providers import is_local_url
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _FENCED_BLOCK_RE = re.compile(r"```(?:json|markdown|md)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -27,6 +28,8 @@ class ReviewComment:
     line: int | None
     issue: str
     suggestion: str
+    confidence: float = 1.0
+    category: str = "general"
 
 
 @dataclass
@@ -57,6 +60,16 @@ def _coerce_line(raw: Any) -> int | None:
             val = int(digits)
             return val if val > 0 else None
     return None
+
+
+def _coerce_confidence(raw: Any) -> float:
+    if raw is None or isinstance(raw, bool):
+        return 0.85
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.85
+    return max(0.0, min(1.0, val))
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -102,7 +115,7 @@ def _strip_wrapping_fences(text: str) -> str:
 
 
 class LLMClient:
-    """Minimal client for OpenAI/xAI-compatible /chat/completions endpoints."""
+    """Minimal client for OpenAI/xAI/Ollama-compatible /chat/completions endpoints."""
 
     def __init__(
         self,
@@ -137,10 +150,11 @@ class LLMClient:
         temperature: float = 0.2,
         json_mode: bool = False,
     ) -> dict[str, Any]:
-        if not self.config.api_key:
+        local_endpoint = is_local_url(self.config.base_url)
+        if not self.config.api_key and not local_endpoint:
             raise LLMError(
                 "no API key configured; set XAI_API_KEY, GROK_API_KEY, or OPENAI_API_KEY, "
-                "or pass --offline"
+                "switch to --provider ollama, or pass --offline"
             )
 
         payload: dict[str, Any] = {
@@ -153,9 +167,10 @@ class LLMClient:
 
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.config.api_key}",
             "User-Agent": f"patchlens/{__version__}",
         }
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
 
         fallback_no_json_mode = False
         url = self._endpoint()
@@ -175,7 +190,7 @@ class LLMClient:
                 except OSError:
                     pass
 
-                # Some OpenAI-compatible proxies reject response_format; retry once without it.
+                # Some OpenAI-compatible proxies or Ollama builds reject response_format; retry once without it.
                 if exc.code == 400 and json_mode and not fallback_no_json_mode and "response_format" in err_body:
                     payload.pop("response_format", None)
                     fallback_no_json_mode = True
@@ -216,6 +231,9 @@ class LLMClient:
         heuristic_findings: Sequence[Finding] | None = None,
         *,
         lang: str | None = None,
+        project_context: str = "",
+        no_nits: bool = False,
+        min_confidence: float = 0.0,
     ) -> LLMReviewResult:
         target_lang = lang or self.config.lang
         static_notes = ""
@@ -226,16 +244,26 @@ class LLMClient:
             ]
             static_notes = "\nLocal static findings already flagged (skip repeating them unless adding context):\n" + "\n".join(lines)
 
+        guide_block = f"\n\nProject guidelines:\n{project_context}" if project_context else ""
+        nit_rule = (
+            "Ignore formatting, naming preferences, docstrings, or style nits; "
+            "report ONLY genuine bugs, security flaws, broken invariants, or data-loss risks. "
+            if no_nits
+            else ""
+        )
+
         system_prompt = (
             "Review this git diff as a senior engineer. "
-            "Look for bugs, security issues, edge cases, race conditions, and maintainability traps. "
+            "Look for bugs, security issues, edge cases, race conditions, and broken contracts. "
+            f"{nit_rule}"
             "Only reference files and line numbers present in the diff. "
             f"Write in language '{target_lang}' and reply with ONLY a JSON object matching:\n"
             '{"summary": "short paragraph", "comments": ['
-            '{"severity": "low|medium|high", "file_path": "path", "line": 12, '
+            '{"severity": "low|medium|high", "category": "bug|security|performance|maintainability|nit", '
+            '"confidence": 0.9, "file_path": "path", "line": 12, '
             '"issue": "what is wrong", "suggestion": "concrete fix"}]}'
         )
-        user_prompt = f"Review this diff:{static_notes}\n\n```diff\n{diff_text}\n```"
+        user_prompt = f"Review this diff:{static_notes}{guide_block}\n\n```diff\n{diff_text}\n```"
 
         raw_response = self._post_chat(
             [
@@ -258,6 +286,12 @@ class LLMClient:
                 issue = str(item.get("issue") or "").strip()
                 if not issue:
                     continue
+                category = str(item.get("category") or "general").strip().lower()
+                confidence = _coerce_confidence(item.get("confidence"))
+                if no_nits and category == "nit":
+                    continue
+                if confidence < min_confidence:
+                    continue
                 comments.append(
                     ReviewComment(
                         severity=_normalize_severity(item.get("severity")),
@@ -265,6 +299,8 @@ class LLMClient:
                         line=_coerce_line(item.get("line")),
                         issue=issue,
                         suggestion=str(item.get("suggestion") or "").strip(),
+                        confidence=confidence,
+                        category=category,
                     )
                 )
 
@@ -321,6 +357,30 @@ class LLMClient:
             f"Target base branch: {base_branch}{commit_section}\n\n"
             f"Diff:\n```diff\n{diff_text}\n```"
         )
+        raw_response = self._post_chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            json_mode=False,
+        )
+        return _strip_wrapping_fences(self._extract_content(raw_response))
+
+    def generate_release_notes(
+        self,
+        summary_markdown: str,
+        *,
+        version_label: str = "Unreleased",
+        lang: str | None = None,
+    ) -> str:
+        target_lang = lang or self.config.lang
+        system_prompt = (
+            "Turn this release summary into concise, clear release notes in Keep-a-Changelog Markdown. "
+            "Highlight breaking changes or risky migrations first. Only state facts present in the summary. "
+            f"Write in language '{target_lang}'."
+        )
+        user_prompt = f"Release label: {version_label}\n\n{summary_markdown}"
         raw_response = self._post_chat(
             [
                 {"role": "system", "content": system_prompt},
