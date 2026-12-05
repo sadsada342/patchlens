@@ -20,10 +20,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install patchlens
+        run: pip install --no-deps git+https://github.com/sadsada342/patchlens.git
+
       - name: Run offline diff scan
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          python -m patchlens review \
-            --range origin/${{ github.base_ref }}..HEAD \
+          patchlens review \
+            --range "origin/${BASE_REF}...HEAD" \
             --offline \
             --no-save \
             --format sarif \

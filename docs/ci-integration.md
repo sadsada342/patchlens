@@ -27,10 +27,19 @@ Existing custom hook files are preserved: `patchlens` appends a fenced block (`#
 Emit inline PR diff annotations without uploading a SARIF file:
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+
+- name: Install patchlens
+  run: pip install --no-deps git+https://github.com/sadsada342/patchlens.git
+
 - name: Annotate PR diff with patchlens
+  env:
+    BASE_REF: ${{ github.base_ref }}
   run: |
-    python -m patchlens review \
-      --range origin/${{ github.base_ref }}..HEAD \
+    patchlens review \
+      --range "origin/${BASE_REF}...HEAD" \
       --offline \
       --no-save \
       --format github \
@@ -42,10 +51,19 @@ Emit inline PR diff annotations without uploading a SARIF file:
 Generate SARIF 2.1.0 output for a pull request diff and upload it to GitHub Code Scanning:
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+
+- name: Install patchlens
+  run: pip install --no-deps git+https://github.com/sadsada342/patchlens.git
+
 - name: Run patchlens static scan
+  env:
+    BASE_REF: ${{ github.base_ref }}
   run: |
-    python -m patchlens review \
-      --range origin/${{ github.base_ref }}..HEAD \
+    patchlens review \
+      --range "origin/${BASE_REF}...HEAD" \
       --offline \
       --no-save \
       --format sarif \
