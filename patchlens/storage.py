@@ -1,5 +1,3 @@
-"""SQLite storage for review history."""
-
 from __future__ import annotations
 
 from contextlib import closing
@@ -51,6 +49,15 @@ class HistoryRecord:
     llm_comments: list[dict[str, Any]]
 
 
+@dataclass
+class HistoryStats:
+    total_reviews: int
+    by_risk: dict[str, int]
+    total_additions: int
+    total_deletions: int
+    top_rules: list[tuple[str, int]]
+
+
 def resolve_db_path(explicit: str | Path | None = None) -> Path:
     if explicit is not None and str(explicit).strip():
         return Path(explicit).expanduser()
@@ -61,8 +68,6 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
 
 
 class HistoryStore:
-    """Persist and query patchlens review records in SQLite."""
-
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = resolve_db_path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,12 +147,34 @@ class HistoryStore:
             llm_comments=json.loads(row["llm_comments_json"] or "[]"),
         )
 
-    def list_reviews(self, limit: int = 20) -> list[HistoryRecord]:
+    def list_reviews(
+        self,
+        limit: int = 20,
+        *,
+        branch: str | None = None,
+        risk_level: str | None = None,
+        repo_path: str | None = None,
+    ) -> list[HistoryRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if branch:
+            clauses.append("branch = ?")
+            params.append(branch)
+        if risk_level:
+            clauses.append("risk_level = ?")
+            params.append(risk_level.upper())
+        if repo_path:
+            clauses.append("repo_path = ?")
+            params.append(repo_path)
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         safe_limit = max(1, limit)
+        params.append(safe_limit)
+
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM reviews ORDER BY id DESC LIMIT ?",
-                (safe_limit,),
+                f"SELECT * FROM reviews{where_sql} ORDER BY id DESC LIMIT ?",
+                tuple(params),
             ).fetchall()
         return [self._row_to_record(row) for row in rows]
 
@@ -158,3 +185,57 @@ class HistoryStore:
                 (review_id,),
             ).fetchone()
         return self._row_to_record(row) if row is not None else None
+
+    def delete_review(self, review_id: int) -> bool:
+        with closing(self._connect()) as conn:
+            with conn:
+                cursor = conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+                return cursor.rowcount > 0
+
+    def prune_reviews(self, keep_latest: int) -> int:
+        keep = max(0, keep_latest)
+        with closing(self._connect()) as conn:
+            with conn:
+                if keep == 0:
+                    cursor = conn.execute("DELETE FROM reviews")
+                    return int(cursor.rowcount)
+                cursor = conn.execute(
+                    """
+                    DELETE FROM reviews
+                    WHERE id NOT IN (
+                        SELECT id FROM reviews ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (keep,),
+                )
+                return int(cursor.rowcount)
+
+    def get_stats(self) -> HistoryStats:
+        by_risk = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
+        rule_counts: dict[str, int] = {}
+
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT risk_level, additions, deletions, findings_json FROM reviews"
+            ).fetchall()
+
+        total_add = 0
+        total_del = 0
+        for row in rows:
+            risk = str(row["risk_level"]).upper()
+            by_risk[risk] = by_risk.get(risk, 0) + 1
+            total_add += int(row["additions"])
+            total_del += int(row["deletions"])
+            for finding in json.loads(row["findings_json"] or "[]"):
+                rid = str(finding.get("rule_id") or "")
+                if rid:
+                    rule_counts[rid] = rule_counts.get(rid, 0) + 1
+
+        top_rules = sorted(rule_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        return HistoryStats(
+            total_reviews=len(rows),
+            by_risk=by_risk,
+            total_additions=total_add,
+            total_deletions=total_del,
+            top_rules=top_rules,
+        )

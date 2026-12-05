@@ -1,5 +1,3 @@
-"""OpenAI / xAI Grok compatible chat completions client using stdlib urllib."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -10,6 +8,7 @@ from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.request
 
+from patchlens import __version__
 from patchlens.config import Config
 from patchlens.heuristics import Finding, Severity
 
@@ -18,7 +17,7 @@ _FENCED_BLOCK_RE = re.compile(r"```(?:json|markdown|md)?\s*(.*?)```", re.DOTALL 
 
 
 class LLMError(RuntimeError):
-    """Raised when an LLM API request fails or returns unusable output."""
+    """Raised when an API call fails or returns unparseable output."""
 
 
 @dataclass
@@ -63,7 +62,7 @@ def _coerce_line(raw: Any) -> int | None:
 def _extract_json_object(text: str) -> dict[str, Any]:
     cleaned = text.strip()
     if not cleaned:
-        raise LLMError("LLM returned an empty response when JSON was expected.")
+        raise LLMError("empty response from model")
 
     try:
         parsed = json.loads(cleaned)
@@ -91,7 +90,7 @@ def _extract_json_object(text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
 
-    raise LLMError("Failed to parse structured JSON from LLM response.")
+    raise LLMError("could not parse JSON object from model response")
 
 
 def _strip_wrapping_fences(text: str) -> str:
@@ -103,7 +102,7 @@ def _strip_wrapping_fences(text: str) -> str:
 
 
 class LLMClient:
-    """Thin client for /chat/completions endpoints with retry/backoff."""
+    """Minimal client for OpenAI/xAI-compatible /chat/completions endpoints."""
 
     def __init__(
         self,
@@ -140,8 +139,8 @@ class LLMClient:
     ) -> dict[str, Any]:
         if not self.config.api_key:
             raise LLMError(
-                "No API key configured. Set XAI_API_KEY, GROK_API_KEY, or OPENAI_API_KEY, "
-                "or run with --offline."
+                "no API key configured; set XAI_API_KEY, GROK_API_KEY, or OPENAI_API_KEY, "
+                "or pass --offline"
             )
 
         payload: dict[str, Any] = {
@@ -155,7 +154,7 @@ class LLMClient:
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.config.api_key}",
-            "User-Agent": "patchlens/0.1.0",
+            "User-Agent": f"patchlens/{__version__}",
         }
 
         fallback_no_json_mode = False
@@ -176,7 +175,7 @@ class LLMClient:
                 except OSError:
                     pass
 
-                # Some OpenAI-compatible servers reject response_format; retry once without it.
+                # Some OpenAI-compatible proxies reject response_format; retry once without it.
                 if exc.code == 400 and json_mode and not fallback_no_json_mode and "response_format" in err_body:
                     payload.pop("response_format", None)
                     fallback_no_json_mode = True
@@ -189,26 +188,26 @@ class LLMClient:
 
                 snippet = err_body.strip()[:300]
                 detail = f": {snippet}" if snippet else ""
-                raise LLMError(f"LLM API request failed with HTTP {exc.code}{detail}") from exc
+                raise LLMError(f"API request failed with HTTP {exc.code}{detail}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if attempt < self.max_retries:
                     self._sleep(self._retry_delay(attempt))
                     continue
-                raise LLMError(f"LLM API connection failed: {exc}") from exc
+                raise LLMError(f"API connection failed: {exc}") from exc
             except json.JSONDecodeError as exc:
-                raise LLMError(f"LLM API returned invalid JSON payload: {exc}") from exc
+                raise LLMError(f"API returned invalid JSON: {exc}") from exc
 
-        raise LLMError("LLM API request exhausted retries.")
+        raise LLMError("API request exhausted retries")
 
     @staticmethod
     def _extract_content(response_data: dict[str, Any]) -> str:
         choices = response_data.get("choices")
         if not isinstance(choices, list) or not choices:
-            raise LLMError("LLM API response contained no choices.")
+            raise LLMError("API response contained no choices")
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
-            raise LLMError("LLM API response contained empty message content.")
+            raise LLMError("API response contained empty message content")
         return content
 
     def review_diff(
@@ -225,18 +224,18 @@ class LLMClient:
                 f"- [{f.severity.upper()}] {f.file_path}:{f.line or '?'} ({f.rule_id}) {f.message}"
                 for f in heuristic_findings[:20]
             ]
-            static_notes = "\nStatic findings already flagged locally (do not merely repeat them unless adding context):\n" + "\n".join(lines)
+            static_notes = "\nLocal static findings already flagged (skip repeating them unless adding context):\n" + "\n".join(lines)
 
         system_prompt = (
-            "You are a senior software engineer reviewing a git diff. "
-            "Focus on bugs, security flaws, edge cases, race conditions, and maintainability. "
-            "Do not invent files or lines that are not in the diff. "
-            f"Respond in language '{target_lang}' and return ONLY a valid JSON object with schema:\n"
+            "Review this git diff as a senior engineer. "
+            "Look for bugs, security issues, edge cases, race conditions, and maintainability traps. "
+            "Only reference files and line numbers present in the diff. "
+            f"Write in language '{target_lang}' and reply with ONLY a JSON object matching:\n"
             '{"summary": "short paragraph", "comments": ['
             '{"severity": "low|medium|high", "file_path": "path", "line": 12, '
             '"issue": "what is wrong", "suggestion": "concrete fix"}]}'
         )
-        user_prompt = f"Review this git diff:{static_notes}\n\n```diff\n{diff_text}\n```"
+        user_prompt = f"Review this diff:{static_notes}\n\n```diff\n{diff_text}\n```"
 
         raw_response = self._post_chat(
             [
@@ -281,11 +280,10 @@ class LLMClient:
     def generate_commit_message(self, diff_text: str, *, lang: str | None = None) -> str:
         target_lang = lang or self.config.lang
         system_prompt = (
-            "Write a concise Conventional Commits message for the given git diff. "
-            "Use format `<type>(<optional scope>): <imperative subject>` (e.g., feat, fix, refactor, docs, test, chore). "
-            "Keep the subject line under 72 characters. Optionally include a short body separated by a blank line "
-            "only if the change touches multiple concerns. "
-            f"Write in language '{target_lang}'. Output ONLY the commit message, with no markdown fences or quotes."
+            "Write a concise Conventional Commits message for this git diff. "
+            "Format: `<type>(<optional scope>): <imperative subject>` (feat, fix, refactor, docs, test, chore, ci). "
+            "Keep the subject line under 72 chars. Add a short body only when multiple unrelated areas changed. "
+            f"Write in language '{target_lang}'. Output ONLY the commit message without code fences or quotes."
         )
         raw_response = self._post_chat(
             [
@@ -311,12 +309,12 @@ class LLMClient:
         target_lang = lang or self.config.lang
         commit_section = ""
         if commits:
-            commit_section = "\nCommits in this branch:\n" + "\n".join(f"- {c}" for c in commits[:30])
+            commit_section = "\nCommits in branch:\n" + "\n".join(f"- {c}" for c in commits[:30])
 
         system_prompt = (
-            "Write a clear, accurate GitHub pull request description in Markdown based only on the diff and commit list. "
-            "Include these sections: `## Summary`, `## Changes`, `## Testing`, and `## Risks`. "
-            "Be direct and factual; do not invent tests that were not shown. "
+            "Write a direct, factual GitHub pull request description in Markdown based only on the diff and commit list. "
+            "Use sections: `## Summary`, `## Changes`, `## Testing`, `## Risks`. "
+            "Do not invent test runs that are not evidenced in the diff. "
             f"Write in language '{target_lang}'."
         )
         user_prompt = (
