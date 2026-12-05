@@ -1,17 +1,18 @@
-"""Output formatters for terminal text, JSON, Markdown, and standalone HTML."""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import html
 import json
 import os
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
+from patchlens import __version__
+from patchlens.config import CustomRuleConfig
 from patchlens.git_parser import ParsedDiff
-from patchlens.heuristics import Finding, HeuristicReport, RiskLevel
+from patchlens.heuristics import BUILTIN_RULES, HeuristicReport, RiskLevel, RuleMeta
 from patchlens.llm_client import LLMReviewResult
-from patchlens.storage import HistoryRecord
+from patchlens.metrics import DiffMetrics
+from patchlens.storage import HistoryRecord, HistoryStats
 
 _ANSI_RESET = "\033[0m"
 _ANSI_BOLD = "\033[1m"
@@ -20,6 +21,10 @@ _ANSI_RED = "\033[31m"
 _ANSI_GREEN = "\033[32m"
 _ANSI_YELLOW = "\033[33m"
 _ANSI_CYAN = "\033[36m"
+
+_SARIF_SCHEMA = (
+    "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
+)
 
 
 @dataclass
@@ -35,6 +40,7 @@ class ReviewBundle:
     llm_review: LLMReviewResult | None
     risk_level: RiskLevel
     record_id: int | None = None
+    metrics: DiffMetrics | None = None
 
 
 def compute_overall_risk(
@@ -65,9 +71,7 @@ def _use_color(no_color: bool) -> bool:
 
 
 def _paint(text: str, code: str, enabled: bool) -> str:
-    if not enabled:
-        return text
-    return f"{code}{text}{_ANSI_RESET}"
+    return f"{code}{text}{_ANSI_RESET}" if enabled else text
 
 
 def _risk_color(risk: str) -> str:
@@ -91,8 +95,32 @@ def _format_location(file_path: str, line: int | None) -> str:
     return f"{file_path}:{line}" if line is not None else file_path
 
 
-def _bundle_to_dict(bundle: ReviewBundle) -> dict[str, Any]:
+def _metrics_dict(metrics: DiffMetrics | None) -> dict[str, Any] | None:
+    if metrics is None:
+        return None
     return {
+        "source_files": metrics.source_files,
+        "test_files": metrics.test_files,
+        "doc_files": metrics.doc_files,
+        "binary_files": metrics.binary_files,
+        "branch_delta": metrics.branch_delta,
+        "languages": metrics.languages,
+        "hotspots": [
+            {
+                "path": h.path,
+                "language": h.language,
+                "status": h.status,
+                "additions": h.additions,
+                "deletions": h.deletions,
+                "branch_delta": h.branch_delta,
+            }
+            for h in metrics.hotspots
+        ],
+    }
+
+
+def _bundle_to_dict(bundle: ReviewBundle) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "record_id": bundle.record_id,
         "created_at": bundle.created_at,
         "repo_path": bundle.repo_path,
@@ -107,11 +135,15 @@ def _bundle_to_dict(bundle: ReviewBundle) -> dict[str, Any]:
             "deletions": bundle.parsed_diff.total_deletions,
             "ignored_files": bundle.parsed_diff.ignored_files,
             "truncated": bundle.parsed_diff.truncated,
+            "suppressed": bundle.heuristics.stats.get("suppressed", 0),
         },
         "summary": bundle.llm_review.summary if bundle.llm_review else "",
         "heuristic_findings": [asdict(f) for f in bundle.heuristics.findings],
         "llm_comments": [asdict(c) for c in bundle.llm_review.comments] if bundle.llm_review else [],
     }
+    if bundle.metrics is not None:
+        payload["metrics"] = _metrics_dict(bundle.metrics)
+    return payload
 
 
 def _render_text(bundle: ReviewBundle, *, no_color: bool) -> str:
@@ -132,8 +164,20 @@ def _render_text(bundle: ReviewBundle, *, no_color: bool) -> str:
         f"Diff: {bundle.parsed_diff.file_count} files, "
         f"+{bundle.parsed_diff.total_additions} / -{bundle.parsed_diff.total_deletions}"
     )
-    if bundle.parsed_diff.ignored_files:
-        lines.append(f"Ignored: {len(bundle.parsed_diff.ignored_files)} file(s)")
+
+    if bundle.metrics is not None and bundle.metrics.languages:
+        lang_summary = ", ".join(f"{k}({v})" for k, v in list(bundle.metrics.languages.items())[:5])
+        lines.append(f"Languages: {lang_summary} | Branch delta: {bundle.metrics.branch_delta:+d}")
+
+    suppressed = bundle.heuristics.stats.get("suppressed", 0)
+    if bundle.parsed_diff.ignored_files or suppressed:
+        parts = []
+        if bundle.parsed_diff.ignored_files:
+            parts.append(f"{len(bundle.parsed_diff.ignored_files)} ignored file(s)")
+        if suppressed:
+            parts.append(f"{suppressed} suppressed finding(s)")
+        lines.append("Filtered: " + ", ".join(parts))
+
     if bundle.parsed_diff.truncated:
         lines.append(_paint("Note: diff was truncated at max_diff_chars.", _ANSI_YELLOW, color))
 
@@ -197,6 +241,13 @@ def _render_markdown(bundle: ReviewBundle) -> str:
     if bundle.record_id is not None:
         lines.append(f"- **History ID:** `#{bundle.record_id}`")
 
+    if bundle.metrics is not None and bundle.metrics.hotspots:
+        lines.extend(["", "## Hotspots", ""])
+        for h in bundle.metrics.hotspots[:5]:
+            lines.append(
+                f"- `{h.path}` ({h.language}, +{h.additions}/-{h.deletions}, branch delta {h.branch_delta:+d})"
+            )
+
     lines.extend(["", "## Static Checks", ""])
     if not bundle.heuristics.findings:
         lines.append("No static risk patterns triggered.")
@@ -247,6 +298,20 @@ def _render_html(bundle: ReviewBundle) -> str:
         if static_rows
         else "<p class='muted'>No static risk patterns triggered.</p>"
     )
+
+    hotspot_section = ""
+    if bundle.metrics is not None and bundle.metrics.hotspots:
+        rows = "".join(
+            f"<tr><td><code>{esc(h.path)}</code></td><td>{esc(h.language)}</td>"
+            f"<td>+{h.additions}/-{h.deletions}</td><td>{h.branch_delta:+d}</td></tr>"
+            for h in bundle.metrics.hotspots
+        )
+        hotspot_section = (
+            "<section class='card'>"
+            "<h2>Hotspots</h2>"
+            "<table><thead><tr><th>File</th><th>Language</th><th>Churn</th><th>Branch Delta</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></section>"
+        )
 
     if bundle.llm_review is not None:
         comment_rows = []
@@ -347,6 +412,9 @@ def _render_html(bundle: ReviewBundle) -> str:
   .rule {{ color: var(--muted); font-size: 0.88rem; }}
   .hint {{ margin-top: 6px; color: var(--accent); font-size: 0.92rem; }}
   .muted {{ color: var(--muted); }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
+  th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-weight: 600; }}
   code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }}
   pre {{
     margin: 8px 0 0;
@@ -369,6 +437,7 @@ def _render_html(bundle: ReviewBundle) -> str:
       <div><div class="meta-label">Mode</div><div class="meta-val">{esc(bundle.mode)}</div></div>
       <div><div class="meta-label">Diff Stats</div><div class="meta-val">{bundle.parsed_diff.file_count} files (+{bundle.parsed_diff.total_additions} / -{bundle.parsed_diff.total_deletions})</div></div>
     </section>
+    {hotspot_section}
     <section class="card">
       <h2>Static Checks</h2>
       {static_html}
@@ -380,9 +449,103 @@ def _render_html(bundle: ReviewBundle) -> str:
 """
 
 
+def _sarif_level(severity: str) -> str:
+    sev = severity.lower()
+    if sev == "high":
+        return "error"
+    if sev == "medium":
+        return "warning"
+    return "note"
+
+
+def _render_sarif(bundle: ReviewBundle) -> str:
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    for meta in BUILTIN_RULES:
+        rules_by_id[meta.id] = {
+            "id": meta.id,
+            "name": meta.id,
+            "shortDescription": {"text": meta.summary},
+            "defaultConfiguration": {"level": _sarif_level(meta.default_severity)},
+            "properties": {"category": meta.category},
+        }
+
+    results: list[dict[str, Any]] = []
+    for f in bundle.heuristics.findings:
+        if f.rule_id not in rules_by_id:
+            rules_by_id[f.rule_id] = {
+                "id": f.rule_id,
+                "name": f.rule_id,
+                "shortDescription": {"text": f.message},
+                "defaultConfiguration": {"level": _sarif_level(f.severity)},
+            }
+        msg_text = f"{f.message} Fix: {f.suggestion}" if f.suggestion else f.message
+        location: dict[str, Any] = {
+            "physicalLocation": {
+                "artifactLocation": {"uri": f.file_path},
+            }
+        }
+        if f.line is not None and f.line > 0:
+            location["physicalLocation"]["region"] = {"startLine": f.line}
+        results.append(
+            {
+                "ruleId": f.rule_id,
+                "level": _sarif_level(f.severity),
+                "message": {"text": msg_text},
+                "locations": [location],
+            }
+        )
+
+    if bundle.llm_review is not None:
+        llm_rule_id = "llm-review"
+        rules_by_id.setdefault(
+            llm_rule_id,
+            {
+                "id": llm_rule_id,
+                "name": llm_rule_id,
+                "shortDescription": {"text": "LLM-assisted code review comment"},
+            },
+        )
+        for c in bundle.llm_review.comments:
+            msg_text = f"{c.issue} Suggestion: {c.suggestion}" if c.suggestion else c.issue
+            location = {
+                "physicalLocation": {
+                    "artifactLocation": {"uri": c.file_path},
+                }
+            }
+            if c.line is not None and c.line > 0:
+                location["physicalLocation"]["region"] = {"startLine": c.line}
+            results.append(
+                {
+                    "ruleId": llm_rule_id,
+                    "level": _sarif_level(c.severity),
+                    "message": {"text": msg_text},
+                    "locations": [location],
+                }
+            )
+
+    sarif = {
+        "$schema": _SARIF_SCHEMA,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "patchlens",
+                        "version": __version__,
+                        "informationUri": "https://github.com/sadsada342/patchlens",
+                        "rules": list(rules_by_id.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2, ensure_ascii=False)
+
+
 def render_report(
     bundle: ReviewBundle,
-    fmt: Literal["text", "json", "markdown", "html"] = "text",
+    fmt: Literal["text", "json", "markdown", "html", "sarif"] = "text",
     *,
     no_color: bool = False,
 ) -> str:
@@ -394,7 +557,9 @@ def render_report(
         return _render_markdown(bundle)
     if fmt == "html":
         return _render_html(bundle)
-    raise ValueError(f"Unsupported report format: {fmt}")
+    if fmt == "sarif":
+        return _render_sarif(bundle)
+    raise ValueError(f"unsupported report format: {fmt}")
 
 
 def render_history_list(records: Sequence[HistoryRecord], *, no_color: bool = False) -> str:
@@ -402,13 +567,14 @@ def render_history_list(records: Sequence[HistoryRecord], *, no_color: bool = Fa
         return "No saved reviews found."
 
     color = _use_color(no_color)
-    lines = [_paint("ID   Risk     Target            Diff           Created", _ANSI_BOLD, color)]
+    lines = [_paint("ID   Risk     Target            Branch            Diff           Created", _ANSI_BOLD, color)]
     for rec in records:
         risk_text = f"{rec.risk_level:<6}"
         risk_col = _paint(risk_text, _risk_color(rec.risk_level), color)
         diff_stat = f"{rec.files_changed}f +{rec.additions}/-{rec.deletions}"
+        branch_col = rec.branch[:16]
         lines.append(
-            f"{rec.id:<4} {risk_col}   {rec.diff_target:<16}  {diff_stat:<13}  {rec.created_at}"
+            f"{rec.id:<4} {risk_col}   {rec.diff_target:<16}  {branch_col:<16}  {diff_stat:<13}  {rec.created_at}"
         )
     return "\n".join(lines)
 
@@ -452,4 +618,74 @@ def render_history_detail(record: HistoryRecord, *, no_color: bool = False) -> s
             if suggestion:
                 lines.append(f"    suggestion: {suggestion}")
 
+    return "\n".join(lines)
+
+
+def render_history_stats(stats: HistoryStats, *, no_color: bool = False) -> str:
+    color = _use_color(no_color)
+    lines = [
+        _paint("History summary", _ANSI_BOLD, color),
+        f"Total reviews: {stats.total_reviews}",
+        (
+            "By risk: "
+            f"HIGH={stats.by_risk.get('HIGH', 0)}, "
+            f"MEDIUM={stats.by_risk.get('MEDIUM', 0)}, "
+            f"LOW={stats.by_risk.get('LOW', 0)}"
+        ),
+        f"Total lines reviewed: +{stats.total_additions} / -{stats.total_deletions}",
+    ]
+    if stats.top_rules:
+        lines.append("")
+        lines.append(_paint("Most frequent rules:", _ANSI_BOLD, color))
+        for rule_id, count in stats.top_rules:
+            lines.append(f"  {rule_id:<24} {count}")
+    return "\n".join(lines)
+
+
+def render_rules_list(
+    rules: Sequence[RuleMeta],
+    custom_rules: Sequence[CustomRuleConfig],
+    disabled: Sequence[str],
+    overrides: Mapping[str, str],
+    *,
+    no_color: bool = False,
+) -> str:
+    color = _use_color(no_color)
+    disabled_set = set(disabled)
+    lines = [_paint("ID                       Severity  Category  Status    Summary", _ANSI_BOLD, color)]
+
+    for meta in rules:
+        eff_sev = overrides.get(meta.id, meta.default_severity)
+        status = "disabled" if meta.id in disabled_set else "enabled"
+        sev_col = _paint(f"{eff_sev:<8}", _severity_color(eff_sev), color)
+        lines.append(f"{meta.id:<24} {sev_col}  {meta.category:<8}  {status:<8}  {meta.summary}")
+
+    for rule in custom_rules:
+        eff_sev = overrides.get(rule.id, rule.severity)
+        status = "disabled" if rule.id in disabled_set else "enabled"
+        sev_col = _paint(f"{eff_sev:<8}", _severity_color(eff_sev), color)
+        lines.append(f"{rule.id:<24} {sev_col}  {'custom':<8}  {status:<8}  {rule.message}")
+
+    return "\n".join(lines)
+
+
+def render_rule_detail(meta: RuleMeta, *, no_color: bool = False) -> str:
+    color = _use_color(no_color)
+    langs = ", ".join(meta.languages) if meta.languages else "all"
+    return "\n".join(
+        [
+            f"{_paint(meta.id, _ANSI_BOLD, color)} [{meta.default_severity.upper()}]",
+            f"Category:  {meta.category}",
+            f"Languages: {langs}",
+            f"Summary:   {meta.summary}",
+            f"Example:   {meta.example}",
+        ]
+    )
+
+
+def render_doctor_report(info: Mapping[str, str], *, no_color: bool = False) -> str:
+    color = _use_color(no_color)
+    lines = [_paint("patchlens doctor", _ANSI_BOLD, color)]
+    for key, val in info.items():
+        lines.append(f"  {key:<18} {val}")
     return "\n".join(lines)
