@@ -140,6 +140,18 @@ class ParsedDiff:
         return len(self.files)
 
 
+def validate_git_ref(value: str, label: str = "git ref") -> str:
+    """Reject flag-like refs (leading '-') or control/whitespace characters."""
+    val = value.strip()
+    if not val:
+        raise ValueError(f"{label} cannot be empty")
+    if val.startswith("-"):
+        raise ValueError(f"invalid {label} '{value}': cannot start with '-'")
+    if any(ch.isspace() or ord(ch) < 32 for ch in val):
+        raise ValueError(f"invalid {label} '{value}': contains whitespace or control characters")
+    return val
+
+
 def _run_git(args: list[str], cwd: Path | str | None = None) -> str:
     work_dir = str(cwd) if cwd is not None else None
     try:
@@ -196,6 +208,30 @@ def get_current_branch(cwd: Path | str | None = None) -> str:
     return "HEAD"
 
 
+def parse_rev_range(rev_range: str | None, cwd: Path | str | None = None) -> tuple[str | None, str | None]:
+    """Resolve a git revision or range expression into (base_ref, to_ref)."""
+    if not rev_range or not rev_range.strip():
+        return None, None
+    cleaned = validate_git_ref(rev_range, "revision range")
+    if "..." in cleaned:
+        left, right = cleaned.split("...", 1)
+        left_ref = validate_git_ref(left or "HEAD", "base ref")
+        to_ref = validate_git_ref(right or "HEAD", "target ref")
+        try:
+            merge_base = _run_git(["merge-base", left_ref, to_ref], cwd=cwd).strip()
+            if merge_base:
+                return merge_base, to_ref
+        except GitError:
+            pass
+        return left_ref, to_ref
+    if ".." in cleaned:
+        left, right = cleaned.split("..", 1)
+        left_ref = validate_git_ref(left or "HEAD", "base ref")
+        to_ref = validate_git_ref(right or "HEAD", "target ref")
+        return left_ref, to_ref
+    return cleaned, None
+
+
 def get_commit_log(
     cwd: Path | str | None = None,
     *,
@@ -204,7 +240,8 @@ def get_commit_log(
 ) -> list[str]:
     args = ["log", f"-n{limit}", "--pretty=format:%h %s"]
     if rev_range:
-        args.append(rev_range)
+        cleaned = validate_git_ref(rev_range, "revision range")
+        args.extend([cleaned, "--"])
     try:
         out = _run_git(args, cwd=cwd)
     except GitError:
@@ -226,6 +263,10 @@ def get_untracked_files(cwd: Path | str | None = None) -> list[str]:
 
 
 def get_file_at_ref(ref: str, rel_path: str, cwd: Path | str | None = None) -> str | None:
+    if ref:
+        ref = validate_git_ref(ref, "git ref")
+    if "\x00" in rel_path or "\n" in rel_path or "\r" in rel_path:
+        raise ValueError("invalid file path for git show")
     posix_rel = rel_path.replace("\\", "/").lstrip("./")
     spec = f"{ref}:{posix_rel}" if ref else f":{posix_rel}"
     try:
@@ -242,13 +283,18 @@ def get_latest_tag(cwd: Path | str | None = None) -> str | None:
         return None
 
 
-def get_status_fingerprint(cwd: Path | str | None = None) -> str:
-    """Hash current working tree + index state to detect file edits in watch mode."""
-    parts = [
-        _run_git(["status", "--porcelain"], cwd=cwd),
-        _run_git(["diff", "--no-color"], cwd=cwd),
-        _run_git(["diff", "--cached", "--no-color"], cwd=cwd),
-    ]
+def get_status_fingerprint(cwd: Path | str | None = None, *, staged: bool = False) -> str:
+    """Hash current working tree or index state to detect edits in watch mode."""
+    porcelain = _run_git(["status", "--porcelain"], cwd=cwd)
+    if staged:
+        staged_lines = "\n".join(line for line in porcelain.splitlines() if line and line[0] not in {" ", "?"})
+        parts = [staged_lines, _run_git(["diff", "--cached", "--no-color"], cwd=cwd)]
+    else:
+        parts = [
+            porcelain,
+            _run_git(["diff", "--no-color"], cwd=cwd),
+            _run_git(["diff", "--cached", "--no-color"], cwd=cwd),
+        ]
     return hashlib.sha256("\0".join(parts).encode("utf-8", errors="replace")).hexdigest()
 
 
@@ -265,7 +311,8 @@ def get_git_diff(
     if staged:
         args.append("--cached")
     elif rev_range:
-        args.append(rev_range)
+        cleaned = validate_git_ref(rev_range, "revision range")
+        args.extend([cleaned, "--"])
     return _run_git(args, cwd=cwd)
 
 
@@ -368,6 +415,8 @@ def parse_unified_diff(
     skip_file = False
     old_line = 0
     new_line = 0
+    old_rem = 0
+    new_rem = 0
     seen_chars = 0
 
     def flush() -> None:
@@ -375,6 +424,34 @@ def parse_unified_diff(
             files.append(cur_file)
 
     for line in raw_diff.splitlines():
+        # Inside an active hunk's remaining line counts, '+' / '-' lines (like '++ x' or '--- sql comment')
+        # belong to file content and must never be parsed as diff headers.
+        if cur_hunk is not None and (old_rem > 0 or new_rem > 0) and not skip_file and cur_file is not None:
+            if max_chars is not None and seen_chars >= max_chars:
+                truncated = True
+                break
+            seen_chars += len(line) + 1
+            if line == r"\ No newline at end of file":
+                continue
+            if line.startswith("+"):
+                cur_hunk.lines.append(DiffLine("add", line[1:], None, new_line))
+                new_line += 1
+                new_rem = max(0, new_rem - 1)
+                continue
+            if line.startswith("-"):
+                cur_hunk.lines.append(DiffLine("del", line[1:], old_line, None))
+                old_line += 1
+                old_rem = max(0, old_rem - 1)
+                continue
+            if line.startswith(" ") or line == "":
+                content = line[1:] if line.startswith(" ") else ""
+                cur_hunk.lines.append(DiffLine("context", content, old_line, new_line))
+                old_line += 1
+                new_line += 1
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+                continue
+
         if line.startswith("diff --git "):
             if max_chars is not None and seen_chars >= max_chars:
                 truncated = True
@@ -386,6 +463,8 @@ def parse_unified_diff(
                 ignored.append(target)
                 cur_file = None
                 cur_hunk = None
+                old_rem = 0
+                new_rem = 0
                 skip_file = True
                 continue
 
@@ -397,6 +476,8 @@ def parse_unified_diff(
                 language=detect_language(target),
             )
             cur_hunk = None
+            old_rem = 0
+            new_rem = 0
             seen_chars += len(line) + 1
             continue
 
@@ -456,6 +537,8 @@ def parse_unified_diff(
             cur_file.hunks.append(cur_hunk)
             old_line = old_start
             new_line = new_start
+            old_rem = old_count
+            new_rem = new_count
         elif cur_hunk is not None:
             if line == r"\ No newline at end of file":
                 continue

@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 
-from patchlens.git_parser import DiffFile, ParsedDiff, get_file_at_ref
+from patchlens.config import resolve_repo_path
+from patchlens.git_parser import DiffFile, ParsedDiff, get_file_at_ref, parse_rev_range
+from patchlens.rules.base import is_comment_line
 
 _DEPENDENCY_FILES = {
     "pyproject.toml",
@@ -16,7 +18,7 @@ _DEPENDENCY_FILES = {
     "go.mod",
 }
 _DESTRUCTIVE_SQL_RE = re.compile(
-    r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|COLUMN)|TRUNCATE\s+TABLE)\b",
+    r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|COLUMN)|TRUNCATE\s+(?:TABLE\s+)?[A-Za-z_\"`\[]+)",
     re.IGNORECASE,
 )
 
@@ -33,19 +35,32 @@ class StructuralSignal:
 def _format_arg_spec(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     args = node.args
     parts: list[str] = []
-    for a in args.posonlyargs:
-        parts.append(f"{a.arg}/")
-    for a in args.args:
-        parts.append(a.arg)
+
+    positional = list(args.posonlyargs) + list(args.args)
+    n_pos = len(positional)
+    n_def = len(args.defaults)
+    first_def_idx = n_pos - n_def
+
+    for idx, arg in enumerate(positional):
+        suffix = "=..." if idx >= first_def_idx else ""
+        slash = "/" if idx < len(args.posonlyargs) else ""
+        parts.append(f"{arg.arg}{suffix}{slash}")
+
     if args.vararg:
         parts.append(f"*{args.vararg.arg}")
     elif args.kwonlyargs:
         parts.append("*")
-    for a in args.kwonlyargs:
-        parts.append(a.arg)
+
+    for idx, arg in enumerate(args.kwonlyargs):
+        has_default = idx < len(args.kw_defaults) and args.kw_defaults[idx] is not None
+        suffix = "=..." if has_default else ""
+        parts.append(f"{arg.arg}{suffix}")
+
     if args.kwarg:
         parts.append(f"**{args.kwarg.arg}")
-    return ", ".join(parts)
+
+    sig = ", ".join(parts)
+    return f"async ({sig})" if isinstance(node, ast.AsyncFunctionDef) else f"({sig})"
 
 
 def _extract_python_symbols(source: str) -> dict[str, tuple[str, int, str]]:
@@ -77,10 +92,16 @@ def _read_new_python_source(
     repo_root: Path,
     *,
     staged: bool,
+    to_ref: str | None = None,
 ) -> str | None:
+    if to_ref is not None:
+        return get_file_at_ref(to_ref, diff_file.path, cwd=repo_root)
     if staged:
         return get_file_at_ref("", diff_file.path, cwd=repo_root)
-    disk_path = repo_root / diff_file.path
+    try:
+        disk_path = resolve_repo_path(repo_root, diff_file.path)
+    except ValueError:
+        return None
     if not disk_path.is_file():
         return None
     try:
@@ -93,23 +114,33 @@ def _python_ast_signals(
     diff_file: DiffFile,
     repo_root: Path,
     *,
-    base_ref: str,
+    base_ref: str | None,
+    to_ref: str | None,
     staged: bool,
 ) -> list[StructuralSignal]:
-    if diff_file.status in {"added", "deleted"}:
+    if diff_file.status == "added" or not base_ref:
         return []
 
     old_ref_path = diff_file.old_path or diff_file.path
     old_src = get_file_at_ref(base_ref, old_ref_path, cwd=repo_root)
-    new_src = _read_new_python_source(diff_file, repo_root, staged=staged)
-    if old_src is None or new_src is None:
+    if old_src is None:
         return []
 
     try:
         old_syms = _extract_python_symbols(old_src)
-        new_syms = _extract_python_symbols(new_src)
     except SyntaxError:
         return []
+
+    if diff_file.status == "deleted":
+        new_syms: dict[str, tuple[str, int, str]] = {}
+    else:
+        new_src = _read_new_python_source(diff_file, repo_root, staged=staged, to_ref=to_ref)
+        if new_src is None:
+            return []
+        try:
+            new_syms = _extract_python_symbols(new_src)
+        except SyntaxError:
+            return []
 
     signals: list[StructuralSignal] = []
     for name, (kind, old_line, old_sig) in old_syms.items():
@@ -149,7 +180,7 @@ def _python_ast_signals(
                     severity="medium",
                     file_path=diff_file.path,
                     line=new_line,
-                    message=f"Signature changed for '{name}': ({old_sig}) -> ({new_sig}).",
+                    message=f"Signature changed for '{name}': {old_sig} -> {new_sig}.",
                 )
             )
 
@@ -165,10 +196,17 @@ def analyze_structural_signals(
     parsed: ParsedDiff,
     repo_root: Path | None = None,
     *,
-    base_ref: str = "HEAD",
+    base_ref: str | None = "HEAD",
+    to_ref: str | None = None,
     staged: bool = False,
+    rev_range: str | None = None,
 ) -> list[StructuralSignal]:
     """Detect deterministic API, dependency, test, and schema signals from a diff."""
+    eff_base = base_ref
+    eff_to = to_ref
+    if rev_range and repo_root is not None:
+        eff_base, eff_to = parse_rev_range(rev_range, cwd=repo_root)
+
     signals: list[StructuralSignal] = []
 
     for diff_file in parsed.files:
@@ -190,7 +228,10 @@ def analyze_structural_signals(
         if _is_migration_or_sql(diff_file.path):
             for hunk in diff_file.hunks:
                 for ln in hunk.lines:
-                    if ln.kind == "add" and _DESTRUCTIVE_SQL_RE.search(ln.content):
+                    if ln.kind != "add" or is_comment_line(ln.content, diff_file.language):
+                        continue
+                    code_part = ln.content.split("--", 1)[0] if diff_file.language == "sql" else ln.content
+                    if _DESTRUCTIVE_SQL_RE.search(code_part):
                         signals.append(
                             StructuralSignal(
                                 kind="destructive-sql",
@@ -206,7 +247,8 @@ def analyze_structural_signals(
                 _python_ast_signals(
                     diff_file,
                     repo_root,
-                    base_ref=base_ref,
+                    base_ref=eff_base,
+                    to_ref=eff_to,
                     staged=staged,
                 )
             )

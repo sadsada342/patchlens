@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from typing import Sequence
 
+from patchlens.config import resolve_repo_path
 from patchlens.git_parser import ParsedDiff
 from patchlens.heuristics import Finding
 
@@ -25,7 +26,63 @@ class FixPatch:
     replacement_line: str | None
 
 
-def _compute_replacement(rule_id: str, disk_line: str) -> tuple[str | None, str] | None:
+def _strip_py_comment(line: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote:
+            if ch == "\\" and quote in {"'", '"'}:
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _yaml_call_has_loader(lines: Sequence[str], start_idx: int) -> bool:
+    m = _YAML_LOAD_RE.search(lines[start_idx])
+    if not m:
+        return True
+    depth = 0
+    started = False
+    parts: list[str] = []
+    for pos in range(start_idx, min(len(lines), start_idx + 12)):
+        code = _strip_py_comment(lines[pos])
+        seg = code[m.start() :] if pos == start_idx else code
+        parts.append(seg)
+        in_quote: str | None = None
+        esc = False
+        for ch in seg:
+            if esc:
+                esc = False
+                continue
+            if in_quote:
+                if ch == "\\":
+                    esc = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in {"'", '"'}:
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+                started = True
+            elif ch == ")":
+                depth -= 1
+                if started and depth <= 0:
+                    return bool(re.search(r"\bLoader\s*=", " ".join(parts)))
+    return bool(re.search(r"\bLoader\s*=", " ".join(parts)))
+
+
+def _compute_replacement(rule_id: str, lines: Sequence[str], idx: int) -> tuple[str | None, str] | None:
+    disk_line = lines[idx]
     if rule_id == "debug-breakpoint" and _BREAKPOINT_ONLY_RE.match(disk_line):
         return None, "Remove standalone debugger breakpoint line."
 
@@ -36,7 +93,7 @@ def _compute_replacement(rule_id: str, disk_line: str) -> tuple[str | None, str]
             return f"{indent}except Exception:{rest}", "Narrow bare except: to except Exception:."
 
     if rule_id == "unsafe-deserialization":
-        if _YAML_LOAD_RE.search(disk_line) and "Loader=" not in disk_line:
+        if _YAML_LOAD_RE.search(disk_line) and not _yaml_call_has_loader(lines, idx):
             updated = _YAML_LOAD_RE.sub("yaml.safe_load(", disk_line, count=1)
             return updated, "Replace yaml.load(...) with yaml.safe_load(...)."
 
@@ -49,7 +106,7 @@ def plan_fixes(
     repo_root: Path,
 ) -> list[FixPatch]:
     """Build deterministic, line-verified fix patches for safe static findings."""
-    del parsed  # kept in signature for caller symmetry
+    del parsed
     patches: list[FixPatch] = []
     seen: set[tuple[str, int, str]] = set()
     file_cache: dict[str, list[str]] = {}
@@ -61,7 +118,10 @@ def plan_fixes(
         if key in seen:
             continue
 
-        disk_path = repo_root / finding.file_path
+        try:
+            disk_path = resolve_repo_path(repo_root, finding.file_path)
+        except ValueError:
+            continue
         if not disk_path.is_file():
             continue
 
@@ -77,7 +137,7 @@ def plan_fixes(
             continue
 
         disk_line = lines[idx]
-        computed = _compute_replacement(finding.rule_id, disk_line)
+        computed = _compute_replacement(finding.rule_id, lines, idx)
         if computed is None:
             continue
 
@@ -117,7 +177,10 @@ def apply_fixes(patches: Sequence[FixPatch], repo_root: Path) -> int:
 
     applied = 0
     for rel_path, file_patches in by_file.items():
-        disk_path = repo_root / rel_path
+        try:
+            disk_path = resolve_repo_path(repo_root, rel_path)
+        except ValueError:
+            continue
         if not disk_path.is_file():
             continue
         raw = disk_path.read_text(encoding="utf-8", errors="replace")
