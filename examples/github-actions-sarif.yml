@@ -1,0 +1,36 @@
+name: Patchlens Diff Scan
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  patchlens:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run offline diff scan
+        run: |
+          python -m patchlens review \
+            --range origin/${{ github.base_ref }}..HEAD \
+            --offline \
+            --no-save \
+            --format sarif \
+            --output patchlens.sarif
+
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: patchlens.sarif
