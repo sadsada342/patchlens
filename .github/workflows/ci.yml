@@ -24,5 +24,8 @@ jobs:
       - name: Run unit and CLI tests
         run: python -m unittest discover -s tests -v
 
-      - name: Smoke check CLI entrypoint
-        run: python -m patchlens --help
+      - name: Smoke check CLI subcommands
+        run: |
+          python -m patchlens --version
+          python -m patchlens --help
+          python -m patchlens rules --no-color
