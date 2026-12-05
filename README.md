@@ -2,17 +2,17 @@
 
 English | [繁體中文說明](#繁體中文說明)
 
-`patchlens` is a local-first Git diff guardian, reviewer, and commit/release workbench built purely on the Python 3.10+ standard library.
+A local-first CLI that checks your git diffs before you commit or open a PR. Everything runs on Python 3.10+ stdlib with zero third-party packages.
 
-It scans diffs offline for leaked credentials, unsafe code, and breaking API/schema changes; lets you inspect patches in a local browser UI (`patchlens ui`) or triage interactively (`patchlens triage`); and optionally routes redacted, context-enriched diffs to local Ollama/LM Studio models or xAI Grok / OpenAI-compatible APIs without nagging style nits.
+I wanted a fast sanity check that runs offline, catches dumb mistakes (leaked keys, leftover `breakpoint()`, risky `eval`/`shell=True`, accidentally broken function signatures), and gives me a clean local browser view when a diff gets big. If you want an AI second opinion, it masks secrets first, packs in your repo's own rules/context, and sends the diff to Ollama, LM Studio, Grok, or any OpenAI-compatible endpoint — without lecturing you about blank lines.
 
-## Why zero dependencies
+## Why no third-party packages?
 
-A tool sitting inside `pre-commit` hooks, `pre-push` checks, and CI shouldn't break over virtualenv state or third-party transitive packages. Everything runs on Python's stdlib (`ast`, `http.server`, `sqlite3`, `subprocess`, `urllib.request`).
+Stuff that runs inside `pre-commit`, `pre-push`, and CI shouldn't break just because someone switched virtualenvs or a transitive dependency bumped a version. `patchlens` sticks strictly to Python's built-in library (`ast`, `http.server`, `sqlite3`, `subprocess`, `urllib.request`).
 
 ## Install
 
-Requires Python 3.10+ and `git`.
+You'll need Python 3.10+ and `git`.
 
 ```bash
 git clone https://github.com/sadsada342/patchlens.git
@@ -20,33 +20,33 @@ cd patchlens
 pip install -e .
 ```
 
-Or run directly from a checkout without installing:
+Don't feel like installing it? Just run it straight from the repo:
 
 ```bash
 python -m patchlens --help
 ```
 
-## Quick start
+## Getting started
 
-Run the 4-step setup wizard (writes `.patchlens.json` without storing keys):
+Run the quick 4-question setup wizard in your project (writes `.patchlens.json` and never saves API keys to disk):
 
 ```bash
 patchlens setup
 ```
 
-Check staged changes locally (exit code `2` on `HIGH` risk):
+Check what you've staged completely offline (returns exit code `2` if anything hits `HIGH` risk):
 
 ```bash
 patchlens review --staged --offline --fail-on high
 ```
 
-Preview the exact redacted payload and estimated token cost before sending anything to a remote API:
+Before sending anything to a cloud model, inspect the exact redacted payload and estimated cost:
 
 ```bash
 patchlens review --staged --show-payload
 ```
 
-Run an online review with zero style nits using Grok or local Ollama:
+Happy with what's going out? Run an AI review with style nitpicks turned off, or keep everything local with Ollama:
 
 ```bash
 export XAI_API_KEY="xai-..."
@@ -56,30 +56,30 @@ patchlens review --range main..HEAD --profile no-nits
 patchlens review --staged --provider ollama
 ```
 
-Open the local browser diff workbench (binds to `127.0.0.1` only):
+Prefer reading diffs in a browser instead of a terminal? Spin up the local workbench (binds to `127.0.0.1` only):
 
 ```bash
 patchlens ui
 ```
 
-Interactively ignore, baseline, or fix findings from the terminal:
+Or walk through findings one by one in your terminal to fix, ignore, or baseline them:
 
 ```bash
 patchlens triage
 ```
 
-## Key capabilities
+## What it actually does
 
-- **Local-first safety**: `review --offline`, `fix`, `triage`, `baseline`, `split`, `watch`, `ui`, `commit --offline`, `pr --offline`, and `release --offline` all run without network access.
-- **Pre-flight secret redaction**: automatically masks PEM private keys, API tokens, JWTs, DB connection passwords, and custom patterns before sending diffs to remote providers (`--show-payload` lets you verify first).
-- **Zero-nit review profiles**: built-in `balanced`, `no-nits`, `security`, `strict`, and `quick` profiles plus `--min-confidence` and `--no-nits`.
-- **Repo-aware context & AST signals**: flags Python public signature changes, removed symbols, removed tests, dependency manifest edits, and destructive SQL (`DROP`/`TRUNCATE`), and pulls `PATCHLENS.md` / `AGENTS.md` / `CLAUDE.md` / `.cursorrules` into LLM prompts.
-- **Multi-provider presets**: `xai`, `openai`, `ollama`, `lmstudio`, `openrouter`, `deepseek`, `groq`.
-- **Output formats**: ANSI `text`, `json`, `markdown`, standalone `html`, `sarif` (2.1.0), and `github` workflow annotations.
+- **Works fine with Wi-Fi off**: `review --offline`, `fix`, `triage`, `baseline`, `split`, `watch`, `ui`, `commit --offline`, `pr --offline`, and `release --offline` don't touch the network at all.
+- **Scrubs secrets before anything leaves your machine**: PEM private keys, common API tokens, JWTs, DB passwords in URLs, and your own custom regexes get masked before calling remote APIs. Run `--show-payload` anytime you want to double-check.
+- **No-nitpick review profiles**: Pick from `balanced`, `no-nits`, `security`, `strict`, or `quick`, and dial in `--min-confidence` / `--no-nits` so reviewers stick to real bugs.
+- **Understands a bit of your repo**: Spots Python public signature changes, deleted symbols or `test_*` functions, dependency file edits, and destructive SQL (`DROP`/`TRUNCATE`). If your repo has `PATCHLENS.md`, `AGENTS.md`, `CLAUDE.md`, or `.cursorrules`, it feeds those into the review prompt automatically.
+- **Bring your own model**: Built-in presets for `xai`, `openai`, `ollama`, `lmstudio`, `openrouter`, `deepseek`, and `groq`.
+- **Outputs for humans and CI**: Colored terminal `text`, `json`, `markdown`, standalone `html`, `sarif` (2.1.0), and `github` inline PR annotations.
 
-## Configuration
+## Config
 
-`patchlens` walks upward from the current directory looking for `.patchlens.json` and `.patchlensignore`, stopping at `.git`. Environment variables override file values.
+`patchlens` walks upward from your current directory to find `.patchlens.json` and `.patchlensignore` (stopping at `.git`). Anything set in environment variables wins over the config file.
 
 | Environment variable | Overrides | Default |
 | --- | --- | --- |
@@ -91,18 +91,18 @@ patchlens triage
 | `PATCHLENS_LANG` | `lang` | `en` |
 | `PATCHLENS_DB` | `db_path` | `~/.patchlens/history.db` |
 
-See [examples/patchlens.json](examples/patchlens.json) for custom rules, redaction patterns, severity overrides, and profiles.
+Check [examples/patchlens.json](examples/patchlens.json) if you want custom regex rules, extra redaction patterns, severity tweaks, or your own profiles.
 
-## Command overview
+## Commands
 
 ```text
-patchlens                          Show local repo status and quick commands
-patchlens review   [options]       Scan diff statically and/or via LLM
-patchlens ui       [options]       Launch localhost browser diff & note workbench
-patchlens triage   [options]       Interactively ignore, baseline, or fix findings
-patchlens fix      [--apply]       Preview or apply safe deterministic fixes
-patchlens watch    [options]       Watch working tree / staged changes continuously
-patchlens split    [--staged]      Suggest clean Conventional Commit splits
+patchlens                          Quick repo status and common commands
+patchlens review   [options]       Run static checks and/or LLM review on a diff
+patchlens ui       [options]       Open the localhost browser diff & note workbench
+patchlens triage   [options]       Walk through findings to fix, ignore, or baseline them
+patchlens fix      [--apply]       Preview or apply safe auto-fixes
+patchlens watch    [options]       Re-scan automatically as you edit files
+patchlens split    [--staged]      Group messy changes into clean commit suggestions
 patchlens baseline {create|status|prune}
 patchlens commit   [--staged] [--offline] [--apply]
 patchlens pr       [--base main] [--offline] [--output FILE]
@@ -117,7 +117,7 @@ patchlens init     [--provider P] [--profile P] [--force]
 patchlens completions {bash|zsh|powershell}
 ```
 
-## Architecture
+## How it's wired up
 
 ```text
 git diff ──▶ git_parser.py ──▶ metrics.py / ast_signals.py ──▶ rules/ ──▶ baseline.py
@@ -128,17 +128,17 @@ git diff ──▶ git_parser.py ──▶ metrics.py / ast_signals.py ──▶
                                                        └────▶ storage.py (~/.patchlens/history.db)
 ```
 
-Detailed guides:
+More docs if you want the details:
 
-- Providers, Ollama setup, and secret redaction: [docs/providers.md](docs/providers.md)
-- Browser UI, interactive triage, baseline, autofix, and split advisor: [docs/webui-and-triage.md](docs/webui-and-triage.md)
-- Static rules and inline suppressions: [docs/rules.md](docs/rules.md)
+- Providers, Ollama, and secret redaction: [docs/providers.md](docs/providers.md)
+- Browser UI, triage, baselines, auto-fix, and commit splitting: [docs/webui-and-triage.md](docs/webui-and-triage.md)
+- Static rules and inline `# patchlens: ignore`: [docs/rules.md](docs/rules.md)
 - Git hooks, exit codes, and GitHub SARIF/annotations: [docs/ci-integration.md](docs/ci-integration.md)
-- Release history: [CHANGELOG.md](CHANGELOG.md)
+- What changed in each version: [CHANGELOG.md](CHANGELOG.md)
 
-## Limitations
+## What it doesn't do
 
-Static checks inspect unified diff hunks, and AST structural diffing currently parses Python files only. Cross-file taint tracking and full-program type checking belong in dedicated SAST tools or language compilers; `patchlens` is built to catch common footguns quickly before commit or PR review.
+Static checks only look at changed diff hunks, and AST structural diffing only handles Python right now. It's not trying to replace a full SAST scanner or a compiler's type checker — it's just here to catch everyday footguns fast before you hit push.
 
 ## Tests
 
@@ -148,28 +148,26 @@ python -m unittest discover -s tests -v
 
 ## 繁體中文說明
 
-### 這個工具是幹嘛的？
+### 這工具在幹嘛的？
 
-`patchlens` 是一個以本機優先（local-first）的 Git Diff 檢查、程式碼審查與提交輔助 CLI 工具，**完全使用 Python 3.10+ 標準函式庫實作，零第三方執行依賴**，不會因為虛擬環境或套件衝突而搞壞 Git Hook 或 CI 流程。
+簡單講，就是一個在 `git commit` 或開 PR 之前，先幫你檢查 `git diff` 的命令列小工具。整個專案只用 Python 3.10+ 內建函式庫寫成，完全不用裝第三方套件，塞進 git hook 或 CI 跑起來很穩，不怕哪天虛擬環境或相依套件一升就炸掉。
 
-它主要幫你解決三件事，全部都圍繞著「把程式碼 commit、推上遠端或送出 PR 前做好把關」：
+寫 code 平常最容易踩的雷其實都差不多：忘記把 API key 或 `breakpoint()` 刪掉、改到公開函式參數卻沒注意、或是丟給 AI review 結果它整篇都在念縮排跟命名，順便還擔心把公司的密鑰直接傳出去。`patchlens` 主要就是幫你省下這些麻煩：
 
-1. **離線安全網（免 API Key、不連網也能跑）**
-   - 在變更離開電腦前，自動掃描 `git diff` 裡的疑似 API Key、私鑰、硬編碼密碼、`eval()`、`subprocess(..., shell=True)`、SQL 字串拼接、未移除的 `breakpoint()` / `console.log()` 等風險。
-   - 透過 Python AST 與結構檢查，額外提醒公開函式簽章變動、被刪掉的符號或 `test_*` 測試、相依套件清單異動，以及破壞性 SQL（`DROP` / `TRUNCATE`）。
-2. **本機審查工作台與整理工具**
-   - `patchlens ui`：開啟只綁定 `127.0.0.1` 的本機瀏覽器畫面，用好讀的介面檢視每個檔案與行號、勾選已看過的檔案，並留下存在本機 `~/.patchlens/history.db` 的筆記。
-   - `patchlens triage` / `patchlens fix`：在終端機逐條處理掃描結果（套用安全自動修復、加上行內 `# patchlens: ignore` 忽略註解，或記進 `.patchlens-baseline.json` 忽略歷史舊債）。
-   - `patchlens split`：工作目錄混了多個功能的修改時，自動幫你配對程式本體與測試檔、分開文件/CI 設定，列出可直接執行的 `git add` / `git commit` 拆分步驟。
-3. **可選的 AI 深度審查（先遮罩機密、少廢話）**
-   - 送給遠端模型前會自動遮罩私鑰、Token、JWT 與資料庫連線密碼；可用 `--show-payload` 先看過實際送出的內容與預估費用再決定。
-   - 支援本機 Ollama / LM Studio（完全免金鑰）以及 xAI Grok、OpenAI、OpenRouter、DeepSeek、Groq，並內建 `--profile no-nits` 過濾掉瑣碎的排版挑剔。
+- **不連網就能先掃一輪**：免 API key、完全在本機跑，幫你抓疑似外洩的 key/密碼、`eval()`、`subprocess(..., shell=True)`、SQL 字串亂拼、忘記拿掉的 `breakpoint()` / `console.log()`。Python 檔案還會順便比對 AST，提醒你有沒有動到公開函式的參數、誤刪 `test_*` 測試、改到套件清單，或寫到 `DROP` / `TRUNCATE` 這類危險 SQL。
+- **在自己電腦上慢慢看、順手清掉問題**：
+  - `patchlens ui` 會在本機開一個網頁畫面（只聽 `127.0.0.1`），把 diff 排得清清楚楚，讓你勾選看過的檔案、順手記幾筆筆記（全部存在本機 `~/.patchlens/history.db`）。
+  - 掃出一堆東西懶得一個個開檔改？跑 `patchlens triage` 就能在終端機逐條決定要直接修、加 `# patchlens: ignore` 忽略，還是丟進 `.patchlens-baseline.json` 先壓著歷史舊債。確定安全的小問題也能用 `patchlens fix --apply` 直接幫你清掉。
+  - 一次改太多東西混在一起的時候，跑 `patchlens split` 會幫你把程式和對應的測試配對好、把文件和 CI 設定拆開，直接吐出分組的 `git add` 跟 `git commit` 指令。
+- **想請 AI 幫忙看也沒問題，而且比較放心**：
+  - 真的要送給遠端模型前，會先把私鑰、Token、JWT、資料庫連線密碼通通打碼；不放心的話先跑 `--show-payload`，實際要送出什麼內容、大概花多少錢都能先親眼確認。
+  - 支援本機 Ollama / LM Studio（不用辦 key、直接免費跑），也支援 xAI Grok、OpenAI、OpenRouter、DeepSeek、Groq；開個 `--profile no-nits` 就會專心抓真 bug，不會一直碎念排版小事。
 
 ### 新手怎麼開始用？
 
-**前置需求**：電腦已安裝 **Python 3.10+** 與 **Git**，且你位在一個 Git 專案目錄內。
+只要電腦裝了 **Python 3.10 以上** 跟 **Git** 就能直接開始。
 
-#### 步驟 1：取得或安裝
+#### 1. 下載來裝（不裝也能直接跑）
 
 ```bash
 git clone https://github.com/sadsada342/patchlens.git
@@ -177,68 +175,66 @@ cd patchlens
 pip install -e .
 ```
 
-如果不想全域或編輯模式安裝，也可以在這個專案資料夾內直接用 `python -m patchlens` 執行（例如 `python -m patchlens --help`）。
+如果只是想先試玩、懶得 `pip install`，在專案資料夾裡直接改用 `python -m patchlens` 就好（像 `python -m patchlens --help`）。
 
-#### 步驟 2：跑一次互動式設定精靈
-
-切換到你要使用的 Git 專案目錄後，執行：
+#### 2. 切到你的專案，跑一次設定精靈
 
 ```bash
 patchlens setup
 ```
 
-精靈會用四個問題帶你選擇預設模型來源（例如離線或 `xai` / `ollama`）、審查風格（建議新手選 `no-nits` 或 `balanced`）、是否安裝 `pre-commit` hook，然後產生 `.patchlens.json`（不會把任何 API Key 寫進設定檔）。
+它只會問你四個簡單問題（平常想離線用還是接哪家模型、審查要多嚴格、要不要順便裝 `pre-commit` hook），問完會在專案根目錄產生 `.patchlens.json`。放心，它絕對不會把 API key 寫進設定檔裡。
 
-#### 步驟 3：對準備 commit 的修改做第一次離線檢查
+#### 3. 改完程式先跑一次離線掃描
 
-先把改好的檔案加入 Git 暫存區（staging area）：
+平常怎麼 `git add` 就怎麼 `git add`，接著打：
 
 ```bash
 git add .
 patchlens review --staged --offline
 ```
 
-這一步完全不連網也不會花費任何 API 額度，幾秒內就會列出風險等級（`LOW` / `MEDIUM` / `HIGH`）、檔案行號與修改建議。如果希望發現高風險項目時回傳非零結束碼（例如配合 CI 或 Git Hook 卡關），可加上 `--fail-on high`。
+這一步完全不連網、不花錢，幾秒就會告訴你目前風險高不高（`LOW` / `MEDIUM` / `HIGH`）以及問題出在哪一行。如果你想讓它在抓到高風險時直接回傳錯誤（方便拿去卡 CI 或 git hook），補上 `--fail-on high` 就行。
 
-#### 步驟 4：用瀏覽器檢視 diff 或互動式處理問題
+#### 4. 看 diff 或把問題順手處理掉
 
-- 想在網頁畫面慢慢看 diff、做筆記或標記已看過的檔案：
+- 不想在終端機看黑白字，想開瀏覽器慢慢看、順便留筆記：
 
 ```bash
 patchlens ui --staged
 ```
 
-- 想在終端機逐一決定每條警告要修復、忽略還是放進基準線（baseline）：
+- 想在終端機一條一條處理掃出來的東西（直接修、加註解忽略，或丟進 baseline）：
 
 ```bash
 patchlens triage --staged
 ```
 
-- 想先預覽確定安全的自動修正（例如拿掉忘記刪的 `breakpoint()` 或把裸 `except:` 改嚴謹），確認無誤再寫回檔案：
+- 懶得自己手動拿掉 `breakpoint()` 或把裸 `except:` 改成 `except Exception:`，可以先預覽它打算改什麼，看沒問題再套用：
 
 ```bash
 patchlens fix
 patchlens fix --apply
 ```
 
-#### 步驟 5：（選用）開啟 AI 審查
+#### 5. 想加開 AI 幫忙 review 的話
 
-先預覽遮罩機密後的送出內容與預估花費，確認裡面沒有敏感資訊：
+建議先看一次打碼後的實際內容跟預估費用，確認沒有敏感東西會跑出去：
 
 ```bash
 patchlens review --staged --show-payload
 ```
 
-確認後，你可以選擇兩種方式：
+沒問題的話看你要用哪種：
 
-- **純本機模型（不用申請 Key）**：先確定 Ollama 有啟動，再指定 `--provider ollama`：
+- **用本機 Ollama（免費、免 key）**：先確認本機 Ollama 有開，就能直接跑：
 
 ```bash
 patchlens providers --probe-ollama
 patchlens review --staged --provider ollama
 ```
 
-- **xAI Grok 或其他相容 API**：把金鑰放在環境變數，搭配去雜訊模式執行：
+- **用 xAI Grok（或其他相容 API）**：把 key 設在環境變數裡，搭配 `--profile no-nits` 跑就行：
 
 ```bash
 # macOS / Linux
@@ -250,15 +246,15 @@ $env:XAI_API_KEY="xai-..."
 patchlens review --staged --profile no-nits
 ```
 
-### 日常開發常用指令
+### 平常最常隨手打的幾條指令
 
 ```bash
-patchlens                                       # 查看目前 repo 狀態與常用指令提示
-patchlens split                                 # 修改太雜時，取得拆分 commit 建議
-patchlens commit --staged --offline             # 離線草擬 Conventional Commit 訊息
-patchlens pr --base main --offline              # 離線整理 PR 說明草稿
-patchlens hook install --type pre-commit --fail-on high   # commit 前自動阻擋高風險變更
-patchlens doctor                                # 檢查目前環境、設定檔、hook 與資料庫狀態
+patchlens                                       # 忘了怎麼用，或想看一下目前改了幾個檔，直接打這個
+patchlens split                                 # 一次改太雜時，叫它幫你規劃怎麼拆 commit
+patchlens commit --staged --offline             # 懶得想 commit message，離線先幫你生一版
+patchlens pr --base main --offline              # 開 PR 前離線把變更重點整理成草稿
+patchlens hook install --type pre-commit --fail-on high   # 裝個 pre-commit hook，以後忘了掃也能擋住高風險變更
+patchlens doctor                                # 覺得怪怪的時候跑一下，把環境、設定檔跟 hook 狀態一次列出來
 ```
 
 ## License
