@@ -37,6 +37,8 @@ from patchlens.git_parser import (
 from patchlens.heuristics import (
     BUILTIN_RULES,
     HeuristicReport,
+    RuleMeta,
+    Severity,
     analyze_diff,
     calculate_risk_level,
     get_rule_meta,
@@ -174,16 +176,23 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     ui_p.add_argument("--profile", help="Review profile to apply.")
     ui_p.add_argument("--no-open", action="store_true", help="Do not open a browser window automatically.")
+    ui_p.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding the local UI server to non-loopback addresses.",
+    )
 
     triage_p = subparsers.add_parser("triage", help="Interactively ignore, baseline, or fix static findings.")
     triage_target = triage_p.add_mutually_exclusive_group()
     triage_target.add_argument("--staged", action="store_true", help="Inspect staged changes.")
     triage_target.add_argument("--range", dest="rev_range", help="Inspect a git revision range.")
     triage_p.add_argument("--profile", help="Review profile to apply.")
+    triage_p.add_argument("--no-baseline", action="store_true", help="Include baselined findings during triage.")
 
     fix_p = subparsers.add_parser("fix", help="Preview or apply safe deterministic fixes for static findings.")
     fix_p.add_argument("--staged", action="store_true", help="Scan staged diff instead of working tree.")
     fix_p.add_argument("--apply", action="store_true", help="Write fixes to disk (default prints dry-run preview).")
+    fix_p.add_argument("--profile", help="Review profile to apply.")
 
     watch_p = subparsers.add_parser("watch", help="Continuously watch repo changes and report diff risk.")
     watch_p.add_argument("--staged", action="store_true", help="Watch staged diff.")
@@ -199,10 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
     base_create = base_sub.add_parser("create", help="Record current findings into the baseline file.")
     base_create.add_argument("--staged", action="store_true")
     base_create.add_argument("--range", dest="rev_range")
+    base_create.add_argument("--profile", help="Review profile to apply.")
     base_sub.add_parser("status", help="Show count of entries in the baseline file.")
     base_prune = base_sub.add_parser("prune", help="Remove stale baseline entries no longer in current diff.")
     base_prune.add_argument("--staged", action="store_true")
     base_prune.add_argument("--range", dest="rev_range")
+    base_prune.add_argument("--profile", help="Review profile to apply.")
 
     history_p = subparsers.add_parser("history", help="List, filter, or manage saved review history.")
     history_p.add_argument("--limit", type=int, default=20, help="Maximum number of entries to list (default: 20).")
@@ -275,8 +286,14 @@ def _mask_secret(value: str) -> str:
     return f"{value[:4]}...{value[-4:]}"
 
 
+def _emit_config_warnings(config: Config) -> None:
+    for msg in config.config_warnings:
+        print(f"warning: {msg}", file=sys.stderr)
+
+
 def _prepare_config(cwd: Path, provider: str | None = None, model: str | None = None) -> Config:
     config = load_config(cwd=cwd)
+    _emit_config_warnings(config)
     if provider:
         apply_provider_override(config, provider, model_explicit=bool(model))
     if model:
@@ -351,7 +368,6 @@ def _cmd_review(args: argparse.Namespace) -> int:
     parsed = parse_unified_diff(
         raw_diff,
         ignore_patterns=config.ignore_patterns,
-        max_chars=config.max_diff_chars,
     )
     no_color = bool(args.global_no_color or args.no_color)
 
@@ -397,7 +413,11 @@ def _cmd_review(args: argparse.Namespace) -> int:
         min_severity=eff_min_sev,  # type: ignore[arg-type]
     )
 
-    baseline_path = resolve_baseline_path(repo_root, args.baseline or config.baseline_file)
+    baseline_path = resolve_baseline_path(
+        repo_root,
+        args.baseline or config.baseline_file,
+        allow_external=bool(args.baseline),
+    )
     baselined_count = 0
     if baseline_path.is_file():
         baseline_entries = load_baseline(baseline_path)
@@ -409,10 +429,17 @@ def _cmd_review(args: argparse.Namespace) -> int:
         parsed,
         repo_root=repo_root,
         staged=args.staged,
+        rev_range=args.rev_range,
     )
 
-    use_context = False if args.no_context else True
-    ctx_lines = profile.context_lines if args.context else (0 if args.no_context else config.context_lines)
+    use_context = not args.no_context
+    if args.no_context:
+        ctx_lines = 0
+    elif args.context or args.profile or not config.context_lines_explicit:
+        ctx_lines = profile.context_lines
+    else:
+        ctx_lines = config.context_lines
+
     guide_text = ""
     guide_files: list[str] = []
     if use_context and config.include_repo_guides:
@@ -422,7 +449,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
     llm_review: LLMReviewResult | None = None
 
     if args.show_payload or (not args.offline and parsed.file_count > 0):
-        prompt_diff, _, omitted = build_enriched_prompt_diff(
+        prompt_diff, prompt_truncated, omitted = build_enriched_prompt_diff(
             parsed,
             heuristics.findings,
             repo_root=repo_root if use_context else None,
@@ -430,6 +457,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             context_lines=ctx_lines,
             signals=signals,
         )
+        if prompt_truncated:
+            parsed.truncated = True
+
+        send_guides = guide_text
         if do_redact:
             redaction_res = redact_text(
                 prompt_diff,
@@ -437,12 +468,27 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 redact_emails=config.redact_emails,
             )
             send_diff = redaction_res.text
+            if guide_text:
+                guide_red = redact_text(
+                    guide_text,
+                    custom_patterns=config.redact_patterns,
+                    redact_emails=config.redact_emails,
+                )
+                send_guides = guide_red.text
+                if guide_red.count:
+                    redaction_res.count += guide_red.count
+                    for cat, cnt in guide_red.categories.items():
+                        redaction_res.categories[cat] = redaction_res.categories.get(cat, 0) + cnt
         else:
             send_diff = prompt_diff
 
         if args.show_payload:
-            est_tok = estimate_tokens(send_diff + guide_text)
+            est_tok = estimate_tokens(send_diff + send_guides)
             est_cost = estimate_cost_usd(config.provider, est_tok)
+            sys_preview = (
+                f"Review this git diff as a senior engineer (lang={config.lang}, "
+                f"no_nits={eff_no_nits}, min_confidence={eff_min_conf})."
+            )
             print(
                 render_payload_preview(
                     send_diff,
@@ -452,6 +498,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
                     est_tokens=est_tok,
                     est_cost_usd=est_cost,
                     guide_files=guide_files,
+                    guide_text=send_guides,
+                    system_prompt=sys_preview,
                     omitted_files=omitted,
                     no_color=no_color,
                 )
@@ -463,7 +511,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
             send_diff,
             heuristics.findings,
             lang=config.lang,
-            project_context=guide_text,
+            project_context=send_guides,
             no_nits=eff_no_nits,
             min_confidence=eff_min_conf,
         )
@@ -549,7 +597,6 @@ def _cmd_commit(args: argparse.Namespace) -> int:
     parsed = parse_unified_diff(
         raw_diff,
         ignore_patterns=config.ignore_patterns,
-        max_chars=config.max_diff_chars,
     )
 
     if args.offline:
@@ -605,11 +652,10 @@ def _cmd_pr(args: argparse.Namespace) -> int:
         print(f"error: No diff found between {args.base} and HEAD.", file=sys.stderr)
         return 1
 
-    commits = get_commit_log(repo_root, rev_range=rev_range, limit=30)
+    commits = get_commit_log(repo_root, rev_range=f"{args.base}..HEAD", limit=30)
     parsed = parse_unified_diff(
         raw_diff,
         ignore_patterns=config.ignore_patterns,
-        max_chars=config.max_diff_chars,
     )
 
     if args.offline:
@@ -626,17 +672,22 @@ def _cmd_pr(args: argparse.Namespace) -> int:
         prompt_diff, _, _ = build_prompt_diff(parsed, max_chars=config.max_diff_chars)
         if not prompt_diff:
             prompt_diff = raw_diff[: config.max_diff_chars]
+        send_commits = commits
         if config.should_redact:
             prompt_diff = redact_text(
                 prompt_diff,
                 custom_patterns=config.redact_patterns,
                 redact_emails=config.redact_emails,
             ).text
+            send_commits = [
+                redact_text(c, custom_patterns=config.redact_patterns, redact_emails=config.redact_emails).text
+                for c in commits
+            ]
         client = LLMClient(config)
         description = client.generate_pr_description(
             prompt_diff,
             base_branch=args.base,
-            commits=commits,
+            commits=send_commits,
             lang=config.lang,
         )
 
@@ -657,8 +708,15 @@ def _cmd_release(args: argparse.Namespace) -> int:
     notes = render_offline_release_notes(summary, version_label=args.version_label)
 
     if not args.offline:
+        send_notes = notes
+        if config.should_redact:
+            send_notes = redact_text(
+                notes,
+                custom_patterns=config.redact_patterns,
+                redact_emails=config.redact_emails,
+            ).text
         client = LLMClient(config)
-        notes = client.generate_release_notes(notes, version_label=args.version_label, lang=config.lang)
+        notes = client.generate_release_notes(send_notes, version_label=args.version_label, lang=config.lang)
 
     if args.output:
         _write_text_output(args.output, notes)
@@ -672,7 +730,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     from patchlens.webui import serve_ui
 
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
+    config = _prepare_config(cwd)
     repo_root = get_repo_root(cwd)
     return serve_ui(
         repo_root,
@@ -683,19 +741,20 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         rev_range=args.rev_range,
         profile_name=args.profile,
         open_browser=not args.no_open,
+        allow_remote=args.allow_remote,
     )
 
 
 def _cmd_triage(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
+    config = _prepare_config(cwd)
     profile = resolve_profile(args.profile or config.profile, config.custom_profiles)
     repo_root = get_repo_root(cwd)
     raw_diff = get_git_diff(repo_root, staged=args.staged, rev_range=args.rev_range)
     if not raw_diff.strip():
         print("No changes found to triage.")
         return 0
-    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns)
     heuristics = analyze_diff(
         parsed,
         config=config,
@@ -703,20 +762,37 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         severity_overrides=profile.severity_overrides,
         min_severity=profile.min_severity,  # type: ignore[arg-type]
     )
+    if not args.no_baseline:
+        bpath = resolve_baseline_path(repo_root, config.baseline_file)
+        if bpath.is_file():
+            filtered, _ = filter_baselined(heuristics.findings, load_baseline(bpath))
+            heuristics.findings = filtered
+            heuristics.risk_level = calculate_risk_level(filtered)
     run_triage(repo_root, parsed, heuristics, config)
     return 0
 
 
 def _cmd_fix(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
+    config = _prepare_config(cwd)
+    profile = resolve_profile(getattr(args, "profile", None) or config.profile, config.custom_profiles)
     repo_root = get_repo_root(cwd)
     raw_diff = get_git_diff(repo_root, staged=args.staged)
     if not raw_diff.strip():
         print("No changes found.")
         return 0
-    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
-    heuristics = analyze_diff(parsed, config=config)
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns)
+    heuristics = analyze_diff(
+        parsed,
+        config=config,
+        disabled_rules=profile.disabled_rules,
+        severity_overrides=profile.severity_overrides,
+        min_severity=profile.min_severity,  # type: ignore[arg-type]
+    )
+    bpath = resolve_baseline_path(repo_root, config.baseline_file)
+    if bpath.is_file():
+        filtered, _ = filter_baselined(heuristics.findings, load_baseline(bpath))
+        heuristics.findings = filtered
     patches = plan_fixes(parsed, heuristics.findings, repo_root)
     if not patches:
         print("No safe auto-fixes available.")
@@ -732,7 +808,7 @@ def _cmd_fix(args: argparse.Namespace) -> int:
 
 def _cmd_watch(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
+    config = _prepare_config(cwd)
     profile = resolve_profile(args.profile or config.profile, config.custom_profiles)
     repo_root = get_repo_root(cwd)
     return watch_repo(
@@ -741,18 +817,19 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         interval=args.interval,
         staged=args.staged,
         min_severity=profile.min_severity,
+        profile_name=profile.name,
     )
 
 
 def _cmd_split(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
+    config = _prepare_config(cwd)
     repo_root = get_repo_root(cwd)
     raw_diff = get_git_diff(repo_root, staged=args.staged)
     if not raw_diff.strip():
         print("No changes to split.")
         return 0
-    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns)
     groups = suggest_commit_splits(parsed)
     no_color = bool(args.global_no_color or args.no_color)
     print(render_split_plan(groups, no_color=no_color))
@@ -761,7 +838,7 @@ def _cmd_split(args: argparse.Namespace) -> int:
 
 def _cmd_baseline(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
+    config = _prepare_config(cwd)
     repo_root = get_repo_root(cwd)
     bpath = resolve_baseline_path(repo_root, config.baseline_file)
 
@@ -770,9 +847,16 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
         print(f"{bpath}: {len(entries)} baselined finding(s)")
         return 0
 
+    profile = resolve_profile(getattr(args, "profile", None) or config.profile, config.custom_profiles)
     raw_diff = get_git_diff(repo_root, staged=args.staged, rev_range=args.rev_range)
-    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
-    heuristics = analyze_diff(parsed, config=config)
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns)
+    heuristics = analyze_diff(
+        parsed,
+        config=config,
+        disabled_rules=profile.disabled_rules,
+        severity_overrides=profile.severity_overrides,
+        min_severity=profile.min_severity,  # type: ignore[arg-type]
+    )
 
     if args.baseline_action == "create":
         save_baseline(bpath, heuristics.findings, merge=False)
@@ -826,13 +910,29 @@ def _cmd_history(args: argparse.Namespace) -> int:
 
 
 def _cmd_rules(args: argparse.Namespace) -> int:
-    config = load_config(cwd=Path.cwd())
+    config = _prepare_config(Path.cwd())
+    profile = resolve_profile(config.profile, config.custom_profiles)
+    disabled = list(config.disabled_rules) + [r for r in profile.disabled_rules if r not in config.disabled_rules]
+    overrides = dict(config.severity_overrides)
+    overrides.update(profile.severity_overrides)
     no_color = bool(args.global_no_color or args.no_color)
 
     if args.rule_id:
         meta = get_rule_meta(args.rule_id)
         if meta is None:
-            print(f"error: Unknown built-in rule '{args.rule_id}'.", file=sys.stderr)
+            custom_match = next((r for r in config.custom_rules if r.id == args.rule_id), None)
+            if custom_match is not None:
+                c_sev: Severity = custom_match.severity if custom_match.severity in {"low", "medium", "high"} else "medium"  # type: ignore[assignment]
+                meta = RuleMeta(
+                    id=custom_match.id,
+                    category="custom",
+                    default_severity=c_sev,
+                    summary=custom_match.message,
+                    example=custom_match.pattern,
+                    languages=tuple(custom_match.languages),
+                )
+        if meta is None:
+            print(f"error: Unknown rule '{args.rule_id}'.", file=sys.stderr)
             return 1
         if args.as_json:
             print(json.dumps(asdict(meta), indent=2))
@@ -844,8 +944,8 @@ def _cmd_rules(args: argparse.Namespace) -> int:
         payload = {
             "builtin": [asdict(r) for r in BUILTIN_RULES],
             "custom": [asdict(r) for r in config.custom_rules],
-            "disabled": config.disabled_rules,
-            "severity_overrides": config.severity_overrides,
+            "disabled": disabled,
+            "severity_overrides": overrides,
         }
         print(json.dumps(payload, indent=2))
         return 0
@@ -854,8 +954,8 @@ def _cmd_rules(args: argparse.Namespace) -> int:
         render_rules_list(
             BUILTIN_RULES,
             config.custom_rules,
-            config.disabled_rules,
-            config.severity_overrides,
+            disabled,
+            overrides,
             no_color=no_color,
         )
     )
@@ -863,10 +963,20 @@ def _cmd_rules(args: argparse.Namespace) -> int:
 
 
 def _cmd_providers(args: argparse.Namespace) -> int:
-    config = load_config(cwd=Path.cwd())
+    config = _prepare_config(Path.cwd())
     no_color = bool(args.global_no_color or args.no_color)
-    ollama_models = probe_ollama_models() if args.probe_ollama else []
-    print(render_providers_list(list_providers(), config.provider, ollama_models, no_color=no_color))
+    ollama_url = config.base_url if config.provider == "ollama" else "http://127.0.0.1:11434"
+    ollama_models = probe_ollama_models(ollama_url) if args.probe_ollama else []
+    print(
+        render_providers_list(
+            list_providers(),
+            config.provider,
+            ollama_models,
+            ollama_probed=bool(args.probe_ollama),
+            ollama_url=ollama_url,
+            no_color=no_color,
+        )
+    )
     return 0
 
 
@@ -913,8 +1023,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         pc_text = f"installed ({pc.fail_on})" if pc.installed else "off"
         pp_text = f"installed ({pp.fail_on})" if pp.installed else "off"
         hooks_text = f"pre-commit: {pc_text}, pre-push: {pp_text}"
-        bpath = resolve_baseline_path(repo_root, config.baseline_file)
-        baseline_text = f"{bpath.name} ({len(load_baseline(bpath))} entries)" if bpath.is_file() else "(none)"
+        try:
+            bpath = resolve_baseline_path(repo_root, config.baseline_file)
+            baseline_text = f"{bpath.name} ({len(load_baseline(bpath))} entries)" if bpath.is_file() else "(none)"
+        except ValueError as exc:
+            baseline_text = f"invalid ({exc})"
         _, guides = discover_project_guides(repo_root, config.guide_files)
         guides_text = ", ".join(guides) if guides else "(none)"
     except GitError:

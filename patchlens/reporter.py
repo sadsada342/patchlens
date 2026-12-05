@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, field
 import html
 import json
 import os
+import shlex
 from typing import Any, Literal, Mapping, Sequence
 
 from patchlens import __version__
@@ -590,14 +591,22 @@ def _gh_escape(text: str) -> str:
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def _gh_escape_prop(text: str) -> str:
+    return (
+        _gh_escape(text)
+        .replace(":", "%3A")
+        .replace(",", "%2C")
+    )
+
+
 def _render_github(bundle: ReviewBundle) -> str:
     lines: list[str] = []
     for f in bundle.heuristics.findings:
         cmd = "error" if f.severity == "high" else ("warning" if f.severity == "medium" else "notice")
-        loc_parts = [f"file={f.file_path}"] if f.file_path and f.file_path != "(diff)" else []
+        loc_parts = [f"file={_gh_escape_prop(f.file_path)}"] if f.file_path and f.file_path != "(diff)" else []
         if f.line is not None and f.line > 0 and loc_parts:
             loc_parts.append(f"line={f.line}")
-        loc_parts.append(f"title={f.rule_id}")
+        loc_parts.append(f"title={_gh_escape_prop(f.rule_id)}")
         props = ",".join(loc_parts)
         msg = f"{f.message} Fix: {f.suggestion}" if f.suggestion else f.message
         lines.append(f"::{cmd} {props}::{_gh_escape(msg)}")
@@ -605,7 +614,7 @@ def _render_github(bundle: ReviewBundle) -> str:
     if bundle.llm_review is not None:
         for c in bundle.llm_review.comments:
             cmd = "error" if c.severity == "high" else ("warning" if c.severity == "medium" else "notice")
-            loc_parts = [f"file={c.file_path}"] if c.file_path and c.file_path != "(diff)" else []
+            loc_parts = [f"file={_gh_escape_prop(c.file_path)}"] if c.file_path and c.file_path != "(diff)" else []
             if c.line is not None and c.line > 0 and loc_parts:
                 loc_parts.append(f"line={c.line}")
             loc_parts.append("title=patchlens-llm")
@@ -775,6 +784,8 @@ def render_providers_list(
     active_provider: str,
     ollama_models: Sequence[str] = (),
     *,
+    ollama_probed: bool = False,
+    ollama_url: str = "",
     no_color: bool = False,
 ) -> str:
     color = _use_color(no_color)
@@ -783,9 +794,13 @@ def render_providers_list(
         mark = "*" if p.name == active_provider else " "
         auth = "env key" if p.requires_key else "local"
         lines.append(f"{mark}{p.name:<10} {auth:<8}  {p.default_model:<24}  {p.base_url}")
-    if ollama_models:
+    if ollama_probed:
         lines.append("")
-        lines.append("Detected local Ollama models: " + ", ".join(ollama_models))
+        if ollama_models:
+            lines.append("Detected local Ollama models: " + ", ".join(ollama_models))
+        else:
+            target = ollama_url or "http://127.0.0.1:11434"
+            lines.append(f"No Ollama models detected at {target} (is Ollama running?).")
     return "\n".join(lines)
 
 
@@ -802,8 +817,9 @@ def render_split_plan(groups: Sequence[CommitGroup], *, no_color: bool = False) 
         )
         for fpath in g.files:
             lines.append(f"   - {fpath}")
-        quoted = " ".join(f'"{p}"' if " " in p else p for p in g.files)
-        lines.append(_paint(f"   git add {quoted} && git commit -m \"{g.suggested_message}\"", _ANSI_DIM, color))
+        quoted = " ".join(shlex.quote(p) for p in g.files)
+        msg_q = shlex.quote(g.suggested_message)
+        lines.append(_paint(f"   git add -- {quoted} && git commit -m {msg_q}", _ANSI_DIM, color))
     return "\n".join(lines)
 
 
@@ -816,6 +832,8 @@ def render_payload_preview(
     est_tokens: int,
     est_cost_usd: float,
     guide_files: Sequence[str] = (),
+    guide_text: str = "",
+    system_prompt: str = "",
     omitted_files: Sequence[str] = (),
     no_color: bool = False,
 ) -> str:
@@ -833,6 +851,9 @@ def render_payload_preview(
         )
     if omitted_files:
         lines.append(f"Omitted due to max_diff_chars: {', '.join(omitted_files)}")
-    lines.append("")
-    lines.append(diff_text)
+    if system_prompt:
+        lines.extend(["", "=== System Prompt ===", system_prompt])
+    if guide_text:
+        lines.extend(["", "=== Project Guides (redacted) ===", guide_text])
+    lines.extend(["", "=== Diff Payload ===", diff_text])
     return "\n".join(lines)
