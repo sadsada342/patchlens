@@ -1,0 +1,29 @@
+diff --git a/app/db.py b/app/db.py
+new file mode 100644
+index 0000000..5555555
+--- /dev/null
++++ b/app/db.py
+@@ -0,0 +1,12 @@
++import hashlib
++import pickle
++import yaml
++
++def fetch_user(cursor, uid):
++    return cursor.execute(f"SELECT * FROM users WHERE id = {uid}")
++
++def load_blob(raw):
++    return pickle.loads(raw)
++
++def load_cfg(raw):
++    return yaml.load(raw)
+diff --git a/web/render.ts b/web/render.ts
+new file mode 100644
+index 0000000..6666666
+--- /dev/null
++++ b/web/render.ts
+@@ -0,0 +1,5 @@
++export function mount(el: HTMLElement, html: string) {
++  // @ts-ignore
++  el.innerHTML = html;
++  console.log("mounted");
++}

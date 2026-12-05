@@ -1,0 +1,31 @@
+diff --git a/src/auth.py b/src/auth.py
+index 1111111..2222222 100644
+--- a/src/auth.py
++++ b/src/auth.py
+@@ -1,4 +1,9 @@
+ def login(user):
++    if user is None:
++        return False
++    # TODO: check rate limits here
+     return True
++
++def build_cache(items=[]):
++    return items
+diff --git a/tests/test_auth.py b/tests/test_auth.py
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/tests/test_auth.py
+@@ -0,0 +1,4 @@
++from src.auth import login
++
++def test_login_none():
++    assert login(None) is False
+diff --git a/docs/auth.md b/docs/auth.md
+new file mode 100644
+index 0000000..4444444
+--- /dev/null
++++ b/docs/auth.md
+@@ -0,0 +1,2 @@
++# Auth notes
++Login returns False for None.
