@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import fnmatch
+import hashlib
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -214,6 +215,41 @@ def get_commit_log(
 def get_staged_files(cwd: Path | str | None = None) -> list[str]:
     out = _run_git(["diff", "--cached", "--name-only"], cwd=cwd)
     return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def get_untracked_files(cwd: Path | str | None = None) -> list[str]:
+    try:
+        out = _run_git(["ls-files", "--others", "--exclude-standard"], cwd=cwd)
+    except GitError:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def get_file_at_ref(ref: str, rel_path: str, cwd: Path | str | None = None) -> str | None:
+    posix_rel = rel_path.replace("\\", "/").lstrip("./")
+    spec = f"{ref}:{posix_rel}" if ref else f":{posix_rel}"
+    try:
+        return _run_git(["show", spec], cwd=cwd)
+    except GitError:
+        return None
+
+
+def get_latest_tag(cwd: Path | str | None = None) -> str | None:
+    try:
+        tag = _run_git(["describe", "--tags", "--abbrev=0"], cwd=cwd).strip()
+        return tag or None
+    except GitError:
+        return None
+
+
+def get_status_fingerprint(cwd: Path | str | None = None) -> str:
+    """Hash current working tree + index state to detect file edits in watch mode."""
+    parts = [
+        _run_git(["status", "--porcelain"], cwd=cwd),
+        _run_git(["diff", "--no-color"], cwd=cwd),
+        _run_git(["diff", "--cached", "--no-color"], cwd=cwd),
+    ]
+    return hashlib.sha256("\0".join(parts).encode("utf-8", errors="replace")).hexdigest()
 
 
 def get_git_diff(
