@@ -4,7 +4,9 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
+import sys
 from typing import Literal
 
 from patchlens.git_parser import get_git_dir
@@ -12,6 +14,7 @@ from patchlens.git_parser import get_git_dir
 HookType = Literal["pre-commit", "pre-push"]
 
 _FAIL_ON_RE = re.compile(r"--fail-on\s+(medium|high)")
+_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 @dataclass
@@ -34,21 +37,60 @@ def _hook_path(cwd: Path | str | None = None, hook_type: HookType = "pre-commit"
     return get_git_dir(cwd) / "hooks" / hook_type
 
 
+def _runner_prelude() -> list[str]:
+    exe_posix = shlex.quote(Path(sys.executable).as_posix())
+    return [
+        f"if [ -x {exe_posix} ]; then",
+        f"  _PATCHLENS_PY={exe_posix}",
+        'elif command -v patchlens >/dev/null 2>&1; then',
+        '  _PATCHLENS_PY=""',
+        'elif command -v python3 >/dev/null 2>&1; then',
+        '  _PATCHLENS_PY="python3"',
+        "else",
+        '  _PATCHLENS_PY="python"',
+        "fi",
+    ]
+
+
 def _render_block(hook_type: HookType, fail_on: str) -> str:
     start, end = _markers(hook_type)
-    if hook_type == "pre-commit":
-        cmd = f"python -m patchlens review --staged --offline --fail-on {fail_on} --no-save"
-        return "\n".join([start, cmd, end])
+    lines = [start, *_runner_prelude()]
 
-    # pre-push falls back to HEAD~1..HEAD if no upstream tracking branch exists yet.
-    cmd = (
-        'range="@{u}..HEAD"\n'
-        'if ! git rev-parse --abbrev-ref --symbolic-full-name "@{u}" >/dev/null 2>&1; then\n'
-        '  range="HEAD~1..HEAD"\n'
-        "fi\n"
-        f'python -m patchlens review --range "$range" --offline --fail-on {fail_on} --no-save'
+    if hook_type == "pre-commit":
+        args = f"review --staged --offline --fail-on {fail_on} --no-save"
+        lines.extend(
+            [
+                'if [ -n "$_PATCHLENS_PY" ]; then',
+                f'  "$_PATCHLENS_PY" -m patchlens {args}',
+                "else",
+                f"  patchlens {args}",
+                "fi",
+                end,
+            ]
+        )
+        return "\n".join(lines)
+
+    # pre-push falls back to HEAD~1..HEAD or the empty tree on a single-commit repo.
+    args = f'review --range "$range" --offline --fail-on {fail_on} --no-save'
+    lines.extend(
+        [
+            'range="@{u}..HEAD"',
+            'if ! git rev-parse --abbrev-ref --symbolic-full-name "@{u}" >/dev/null 2>&1; then',
+            "  if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then",
+            '    range="HEAD~1..HEAD"',
+            "  else",
+            f'    range="{_EMPTY_TREE_SHA}..HEAD"',
+            "  fi",
+            "fi",
+            'if [ -n "$_PATCHLENS_PY" ]; then',
+            f'  "$_PATCHLENS_PY" -m patchlens {args}',
+            "else",
+            f"  patchlens {args}",
+            "fi",
+            end,
+        ]
     )
-    return "\n".join([start, cmd, end])
+    return "\n".join(lines)
 
 
 def _extract_block(text: str, hook_type: HookType) -> tuple[int, int] | None:

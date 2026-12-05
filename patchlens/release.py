@@ -5,7 +5,13 @@ from pathlib import Path
 import re
 
 from patchlens.ast_signals import StructuralSignal, analyze_structural_signals
-from patchlens.git_parser import get_commit_log, get_git_diff, get_latest_tag, parse_unified_diff
+from patchlens.git_parser import (
+    get_commit_log,
+    get_git_diff,
+    get_latest_tag,
+    parse_unified_diff,
+    validate_git_ref,
+)
 
 _CONV_RE = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
 
@@ -59,22 +65,28 @@ def collect_release_summary(
     from_ref: str | None = None,
     to_ref: str = "HEAD",
 ) -> ReleaseSummary:
-    resolved_from = from_ref or get_latest_tag(repo_root)
+    clean_to = validate_git_ref(to_ref, "--to ref")
+    resolved_from = validate_git_ref(from_ref, "--from ref") if from_ref else get_latest_tag(repo_root)
+
+    ast_base: str | None
     if resolved_from:
-        rev_range = f"{resolved_from}..{to_ref}"
+        rev_range = f"{resolved_from}..{clean_to}"
         commits = get_commit_log(repo_root, rev_range=rev_range, limit=200)
         raw_diff = get_git_diff(repo_root, rev_range=rev_range)
         display_from = resolved_from
+        ast_base = resolved_from
     else:
-        commits = get_commit_log(repo_root, limit=50)
+        commits = get_commit_log(repo_root, rev_range=clean_to, limit=50)
         if len(commits) > 1:
             oldest_sha = commits[-1].split(" ", 1)[0]
-            rev_range = f"{oldest_sha}..{to_ref}"
+            rev_range = f"{oldest_sha}..{clean_to}"
             raw_diff = get_git_diff(repo_root, rev_range=rev_range)
             display_from = oldest_sha
+            ast_base = oldest_sha
         else:
             raw_diff = ""
             display_from = "root"
+            ast_base = None
 
     sections: dict[str, list[str]] = {}
     for entry in commits:
@@ -82,11 +94,16 @@ def collect_release_summary(
         sections.setdefault(section, []).append(item)
 
     parsed = parse_unified_diff(raw_diff)
-    signals = analyze_structural_signals(parsed, repo_root=repo_root, base_ref=display_from)
+    signals = analyze_structural_signals(
+        parsed,
+        repo_root=repo_root,
+        base_ref=ast_base,
+        to_ref=clean_to,
+    )
 
     return ReleaseSummary(
         from_ref=display_from,
-        to_ref=to_ref,
+        to_ref=clean_to,
         commits_by_section=sections,
         total_commits=len(commits),
         files_changed=parsed.file_count,
