@@ -39,3 +39,27 @@ class TestRedactor(unittest.TestCase):
         res = redact_text("Contact ops@example.org for access.")
         self.assertEqual(res.count, 0)
         self.assertIn("ops@example.org", res.text)
+
+    def test_redacts_unquoted_env_angle_pass_truncated_pem_srv_and_bearer(self) -> None:
+        sample = "\n".join(
+            [
+                "-----BEGIN OPENSSH PRIVATE KEY-----",
+                "+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAlwAAAAdzc2gtcn",
+                "DB_PASSWORD=RealProdPass99!",
+                'DB_PASS = "MyP@ss<word99!"',
+                'GH_FINE = "github_pat_11ABCDEFG01234567890_secretTokenHere"',
+                'MONGO = "mongodb+srv://admin:SrvSecret99@cluster0.example.net/prod"',
+                'REDIS = "rediss://:RedisSecret99@cache.internal:6379/0"',
+                'HDR = "Authorization: Bearer super_secret_bearer_token_123"',
+                "DB_PASSWORD=${DB_PASS}",
+            ]
+        )
+        res = redact_text(sample)
+        self.assertNotIn("b3BlbnNzaC1rZXktdjE", res.text)
+        self.assertNotIn("RealProdPass99!", res.text)
+        self.assertNotIn("MyP@ss<word99!", res.text)
+        self.assertNotIn("github_pat_11ABCDEFG", res.text)
+        self.assertNotIn("SrvSecret99", res.text)
+        self.assertNotIn("RedisSecret99", res.text)
+        self.assertNotIn("super_secret_bearer_token_123", res.text)
+        self.assertIn("${DB_PASS}", res.text)

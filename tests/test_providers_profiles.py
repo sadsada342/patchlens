@@ -80,3 +80,8 @@ class TestProvidersAndProfiles(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             resolve_profile("does-not-exist")
+
+        with self.assertRaises(ValueError):
+            resolve_profile("broken", custom_profiles={"broken": {"disabled_rules": "todo-fixme"}})
+        with self.assertRaises(ValueError):
+            resolve_profile("broken2", custom_profiles={"broken2": {"extends": "nonexistent"}})

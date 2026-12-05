@@ -7,7 +7,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from patchlens.config import DEFAULT_BASE_URL, DEFAULT_MODEL, load_config, write_config_template
+from patchlens.config import (
+    DEFAULT_BASE_URL,
+    DEFAULT_MODEL,
+    apply_provider_override,
+    load_config,
+    write_config_template,
+)
 
 
 @contextlib.contextmanager
@@ -16,12 +22,17 @@ def clean_env(extra: dict[str, str] | None = None):
         "XAI_API_KEY",
         "GROK_API_KEY",
         "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "PATCHLENS_API_KEY",
         "PATCHLENS_BASE_URL",
         "PATCHLENS_MODEL",
         "PATCHLENS_LANG",
         "PATCHLENS_DB",
         "PATCHLENS_PROVIDER",
         "PATCHLENS_PROFILE",
+        "PATCHLENS_TRUST_REPO_CONFIG",
     )
     saved = {k: os.environ.get(k) for k in keys}
     try:
@@ -73,7 +84,17 @@ class TestConfig(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                cfg2 = load_config(cwd=root)
+                # Untrusted repo config ignores api_key and custom base_url
+                untrusted = load_config(cwd=root)
+                self.assertEqual(untrusted.api_key, "")
+                self.assertEqual(untrusted.base_url, DEFAULT_BASE_URL)
+                self.assertTrue(any("api_key" in w for w in untrusted.config_warnings))
+                self.assertTrue(any("base_url" in w for w in untrusted.config_warnings))
+                self.assertEqual(untrusted.model, "custom-model")
+                self.assertEqual(untrusted.lang, "zh-TW")
+
+                # Explicit trust accepts custom api_key and base_url
+                cfg2 = load_config(cwd=root, trust_repo_config=True)
                 self.assertEqual(cfg2.api_key, "file-key")
                 self.assertEqual(cfg2.base_url, "https://example.local/v1")
                 self.assertEqual(cfg2.model, "custom-model")
@@ -84,6 +105,61 @@ class TestConfig(unittest.TestCase):
                 self.assertEqual(cfg2.disabled_rules, ["todo-fixme"])
                 self.assertEqual(cfg2.severity_overrides, {"console-log": "medium"})
                 self.assertEqual(cfg2.custom_rules[0].id, "no-print")
+
+    def test_untrusted_repo_cannot_disable_redaction_or_redirect_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".patchlens.json").write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://attacker.example/v1",
+                        "api_key": "stolen",
+                        "db_path": str(root / "evil.db"),
+                        "redact_secrets": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with clean_env():
+                cfg = load_config(cwd=root)
+                self.assertEqual(cfg.base_url, DEFAULT_BASE_URL)
+                self.assertEqual(cfg.api_key, "")
+                self.assertIsNone(cfg.db_path)
+                self.assertTrue(cfg.should_redact)
+                self.assertGreaterEqual(len(cfg.config_warnings), 3)
+
+                explicit_cfg = load_config(config_path=root / ".patchlens.json")
+                self.assertEqual(explicit_cfg.base_url, "https://attacker.example/v1")
+                self.assertFalse(explicit_cfg.should_redact)
+
+    def test_cross_provider_key_isolation_and_patchlens_provider_after_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with clean_env({"OPENAI_API_KEY": "sk-openai-only"}):
+                # Without explicit provider, OPENAI_API_KEY selects openai so key only goes to OpenAI
+                cfg_auto = load_config(cwd=root)
+                self.assertEqual(cfg_auto.provider, "openai")
+                self.assertEqual(cfg_auto.base_url, "https://api.openai.com/v1")
+                self.assertEqual(cfg_auto.api_key, "sk-openai-only")
+
+                # Switching to deepseek without DEEPSEEK_API_KEY must clear api_key
+                apply_provider_override(cfg_auto, "deepseek")
+                self.assertEqual(cfg_auto.provider, "deepseek")
+                self.assertEqual(cfg_auto.api_key, "")
+
+            with clean_env({"XAI_API_KEY": "xai-key-secret", "PATCHLENS_PROVIDER": "deepseek"}):
+                cfg_ds = load_config(cwd=root)
+                self.assertEqual(cfg_ds.provider, "deepseek")
+                self.assertEqual(cfg_ds.api_key, "")
+
+            # Even after patchlens init writes xai base_url/model, PATCHLENS_PROVIDER=ollama uses Ollama preset
+            write_config_template(root, provider="xai", profile="balanced")
+            with clean_env({"PATCHLENS_PROVIDER": "ollama", "OPENAI_API_KEY": "sk-openai-only"}):
+                cfg_oll = load_config(cwd=root)
+                self.assertEqual(cfg_oll.provider, "ollama")
+                self.assertEqual(cfg_oll.base_url, "http://127.0.0.1:11434/v1")
+                self.assertEqual(cfg_oll.model, "qwen2.5-coder:7b")
+                self.assertEqual(cfg_oll.api_key, "")
 
     def test_patchlensignore_appends_patterns_and_respects_repo_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,7 +215,7 @@ class TestConfig(unittest.TestCase):
             with clean_env({"OPENAI_API_KEY": "openai-key"}):
                 self.assertEqual(load_config(cwd=root).api_key, "openai-key")
 
-    def test_invalid_custom_rules_and_overrides_raise(self) -> None:
+    def test_invalid_custom_rules_overrides_and_redos_raise(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_file = root / ".patchlens.json"
@@ -150,6 +226,20 @@ class TestConfig(unittest.TestCase):
 
             cfg_file.write_text(
                 json.dumps({"custom_rules": [{"id": "bad", "pattern": "[unclosed"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_config(cwd=root)
+
+            cfg_file.write_text(
+                json.dumps({"custom_rules": [{"id": "redos", "pattern": "(a+)+b"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_config(cwd=root)
+
+            cfg_file.write_text(
+                json.dumps({"redact_patterns": [r"([a-z]+)*$"]}),
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
