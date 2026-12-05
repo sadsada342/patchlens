@@ -1,5 +1,3 @@
-"""Git subprocess wrappers and unified diff parser."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -11,8 +9,9 @@ from typing import Literal, Sequence
 
 _DIFF_HEADER_RE = re.compile(r'^diff --git ("?a/.+?"?|a/\S+) ("?b/.+?"?|b/\S+)$')
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
-_EXT_LANGUAGE_MAP: dict[str, str] = {
+_EXT_LANG: dict[str, str] = {
     ".py": "python",
     ".pyi": "python",
     ".js": "javascript",
@@ -25,6 +24,8 @@ _EXT_LANGUAGE_MAP: dict[str, str] = {
     ".rs": "rust",
     ".java": "java",
     ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".swift": "swift",
     ".c": "c",
     ".h": "c",
     ".cpp": "cpp",
@@ -46,20 +47,26 @@ _EXT_LANGUAGE_MAP: dict[str, str] = {
     ".yaml": "yaml",
     ".yml": "yaml",
     ".toml": "toml",
+    ".ini": "ini",
+    ".tf": "hcl",
     ".xml": "xml",
     ".md": "markdown",
+    ".rst": "text",
     ".txt": "text",
 }
 
-_NAME_LANGUAGE_MAP: dict[str, str] = {
+_FILENAME_LANG: dict[str, str] = {
     "Dockerfile": "dockerfile",
+    "Containerfile": "dockerfile",
     "Makefile": "makefile",
+    "GNUmakefile": "makefile",
     "Jenkinsfile": "groovy",
+    "Justfile": "makefile",
 }
 
 
 class GitError(RuntimeError):
-    """Raised when a git command fails or git is unavailable."""
+    """Raised when invoking git fails or the working directory is not a repo."""
 
 
 @dataclass
@@ -87,6 +94,8 @@ class DiffFile:
     status: str
     language: str
     is_binary: bool = False
+    old_mode: str = ""
+    new_mode: str = ""
     hunks: list[DiffHunk] = field(default_factory=list)
 
     @property
@@ -95,11 +104,15 @@ class DiffFile:
 
     @property
     def additions(self) -> int:
-        return sum(1 for hunk in self.hunks for line in hunk.lines if line.kind == "add")
+        return sum(1 for h in self.hunks for ln in h.lines if ln.kind == "add")
 
     @property
     def deletions(self) -> int:
-        return sum(1 for hunk in self.hunks for line in hunk.lines if line.kind == "del")
+        return sum(1 for h in self.hunks for ln in h.lines if ln.kind == "del")
+
+    @property
+    def churn(self) -> int:
+        return self.additions + self.deletions
 
 
 @dataclass
@@ -118,6 +131,10 @@ class ParsedDiff:
         return sum(f.deletions for f in self.files)
 
     @property
+    def total_churn(self) -> int:
+        return self.total_additions + self.total_deletions
+
+    @property
     def file_count(self) -> int:
         return len(self.files)
 
@@ -125,7 +142,7 @@ class ParsedDiff:
 def _run_git(args: list[str], cwd: Path | str | None = None) -> str:
     work_dir = str(cwd) if cwd is not None else None
     try:
-        # Force UTF-8 with replacement so Windows locale defaults do not crash on non-ASCII diffs.
+        # Windows default codepages choke on UTF-8 symbols in diffs unless forced.
         proc = subprocess.run(
             ["git", *args],
             cwd=work_dir,
@@ -136,17 +153,30 @@ def _run_git(args: list[str], cwd: Path | str | None = None) -> str:
             check=False,
         )
     except FileNotFoundError as exc:
-        raise GitError("git executable not found in PATH") from exc
+        raise GitError("git not found in PATH") from exc
 
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise GitError(f"git {' '.join(args)} failed: {detail}")
+        msg = proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
+        raise GitError(f"git {' '.join(args)} failed: {msg}")
     return proc.stdout
 
 
+def get_git_version() -> str:
+    return _run_git(["--version"]).strip()
+
+
 def get_repo_root(cwd: Path | str | None = None) -> Path:
-    out = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd).strip()
-    return Path(out)
+    return Path(_run_git(["rev-parse", "--show-toplevel"], cwd=cwd).strip())
+
+
+def get_git_dir(cwd: Path | str | None = None) -> Path:
+    """Resolve the actual .git directory (works for submodules and worktrees)."""
+    raw = _run_git(["rev-parse", "--git-dir"], cwd=cwd).strip()
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    base = Path(cwd) if cwd is not None else Path.cwd()
+    return (base / path).resolve()
 
 
 def get_current_branch(cwd: Path | str | None = None) -> str:
@@ -157,9 +187,9 @@ def get_current_branch(cwd: Path | str | None = None) -> str:
     except GitError:
         pass
     try:
-        short_sha = _run_git(["rev-parse", "--short", "HEAD"], cwd=cwd).strip()
-        if short_sha:
-            return f"HEAD@{short_sha}"
+        sha = _run_git(["rev-parse", "--short", "HEAD"], cwd=cwd).strip()
+        if sha:
+            return f"HEAD@{sha}"
     except GitError:
         pass
     return "HEAD"
@@ -181,6 +211,11 @@ def get_commit_log(
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
+def get_staged_files(cwd: Path | str | None = None) -> list[str]:
+    out = _run_git(["diff", "--cached", "--name-only"], cwd=cwd)
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
 def get_git_diff(
     cwd: Path | str | None = None,
     *,
@@ -188,7 +223,7 @@ def get_git_diff(
     rev_range: str | None = None,
 ) -> str:
     if staged and rev_range:
-        raise ValueError("Cannot combine --staged with --range.")
+        raise ValueError("cannot combine --staged with --range")
 
     args = ["diff", "--no-color", "--unified=3"]
     if staged:
@@ -200,9 +235,11 @@ def get_git_diff(
 
 def detect_language(path: str) -> str:
     pure = PurePosixPath(path.replace("\\", "/"))
-    if pure.name in _NAME_LANGUAGE_MAP:
-        return _NAME_LANGUAGE_MAP[pure.name]
-    return _EXT_LANGUAGE_MAP.get(pure.suffix.lower(), "text")
+    if pure.name in _FILENAME_LANG:
+        return _FILENAME_LANG[pure.name]
+    if pure.name.startswith("Dockerfile."):
+        return "dockerfile"
+    return _EXT_LANG.get(pure.suffix.lower(), "text")
 
 
 def should_ignore(path: str, patterns: Sequence[str]) -> bool:
@@ -215,8 +252,8 @@ def should_ignore(path: str, patterns: Sequence[str]) -> bool:
     parts = norm.split("/")
     basename = parts[-1]
 
-    for pattern in patterns:
-        pat = pattern.replace("\\", "/").strip()
+    for raw_pat in patterns:
+        pat = raw_pat.replace("\\", "/").strip()
         if not pat:
             continue
         if fnmatch.fnmatch(norm, pat) or fnmatch.fnmatch(basename, pat):
@@ -226,33 +263,54 @@ def should_ignore(path: str, patterns: Sequence[str]) -> bool:
             if norm == prefix or norm.startswith(prefix + "/"):
                 return True
         for idx in range(len(parts)):
-            sub = "/".join(parts[idx:])
-            if fnmatch.fnmatch(sub, pat):
+            if fnmatch.fnmatch("/".join(parts[idx:]), pat):
                 return True
     return False
 
 
-def _clean_diff_path(raw: str, prefix: str) -> str:
-    value = raw.strip()
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    if value.startswith(prefix):
-        return value[len(prefix) :]
-    return value
+def _unquote_git_path(raw: str) -> str:
+    """Decode C-style quoted paths emitted by git for spaces or non-ASCII bytes."""
+    val = raw.strip()
+    if not (len(val) >= 2 and val[0] == '"' and val[-1] == '"'):
+        return val
+    inner = val[1:-1]
+    buf = bytearray()
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 1 < len(inner):
+            octal = _OCTAL_ESCAPE_RE.match(inner, i)
+            if octal:
+                buf.append(int(octal.group(1), 8))
+                i = octal.end()
+                continue
+            nxt = inner[i + 1]
+            escape_map = {"n": b"\n", "t": b"\t", "r": b"\r", '"': b'"', "\\": b"\\"}
+            buf.extend(escape_map.get(nxt, nxt.encode("utf-8")))
+            i += 2
+            continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="replace")
 
 
-def _split_git_header_paths(line: str) -> tuple[str, str]:
+def _strip_diff_prefix(raw: str, prefix: str) -> str:
+    decoded = _unquote_git_path(raw)
+    if decoded.startswith(prefix):
+        return decoded[len(prefix) :]
+    return decoded
+
+
+def _parse_git_header(line: str) -> tuple[str, str]:
     match = _DIFF_HEADER_RE.match(line)
     if match:
-        return _clean_diff_path(match.group(1), "a/"), _clean_diff_path(match.group(2), "b/")
+        return _strip_diff_prefix(match.group(1), "a/"), _strip_diff_prefix(match.group(2), "b/")
 
     rest = line[len("diff --git ") :].strip()
     marker = " b/"
     idx = rest.find(marker)
     if idx != -1:
-        old_p = _clean_diff_path(rest[:idx], "a/")
-        new_p = _clean_diff_path(rest[idx + 1 :], "b/")
-        return old_p, new_p
+        return _strip_diff_prefix(rest[:idx], "a/"), _strip_diff_prefix(rest[idx + 1 :], "b/")
     return rest, rest
 
 
@@ -261,170 +319,162 @@ def parse_unified_diff(
     ignore_patterns: Sequence[str] | None = None,
     max_chars: int | None = None,
 ) -> ParsedDiff:
-    """Parse git unified diff output into structured files, hunks, and lines."""
     if not raw_diff:
         return ParsedDiff(raw_chars=0)
 
     patterns = tuple(ignore_patterns or ())
     files: list[DiffFile] = []
-    ignored_files: list[str] = []
+    ignored: list[str] = []
     truncated = False
 
-    current_file: DiffFile | None = None
-    current_hunk: DiffHunk | None = None
-    skip_current_file = False
+    cur_file: DiffFile | None = None
+    cur_hunk: DiffHunk | None = None
+    skip_file = False
     old_line = 0
     new_line = 0
-    accumulated_chars = 0
+    seen_chars = 0
 
-    def _finalize_current() -> None:
-        if current_file is not None and not skip_current_file:
-            files.append(current_file)
+    def flush() -> None:
+        if cur_file is not None and not skip_file:
+            files.append(cur_file)
 
     for line in raw_diff.splitlines():
         if line.startswith("diff --git "):
-            if max_chars is not None and accumulated_chars >= max_chars:
+            if max_chars is not None and seen_chars >= max_chars:
                 truncated = True
                 break
-            _finalize_current()
-            old_path, new_path = _split_git_header_paths(line)
-            candidate_path = new_path or old_path
-            if should_ignore(candidate_path, patterns):
-                ignored_files.append(candidate_path)
-                current_file = None
-                current_hunk = None
-                skip_current_file = True
+            flush()
+            old_p, new_p = _parse_git_header(line)
+            target = new_p or old_p
+            if should_ignore(target, patterns):
+                ignored.append(target)
+                cur_file = None
+                cur_hunk = None
+                skip_file = True
                 continue
 
-            skip_current_file = False
-            current_file = DiffFile(
-                old_path=old_path,
-                new_path=new_path,
+            skip_file = False
+            cur_file = DiffFile(
+                old_path=old_p,
+                new_path=new_p,
                 status="modified",
-                language=detect_language(candidate_path),
+                language=detect_language(target),
             )
-            current_hunk = None
-            accumulated_chars += len(line) + 1
+            cur_hunk = None
+            seen_chars += len(line) + 1
             continue
 
-        if current_file is None or skip_current_file:
+        if cur_file is None or skip_file:
             continue
 
-        if max_chars is not None and accumulated_chars >= max_chars:
+        if max_chars is not None and seen_chars >= max_chars:
             truncated = True
             break
 
-        accumulated_chars += len(line) + 1
+        seen_chars += len(line) + 1
 
         if line.startswith("new file mode "):
-            current_file.status = "added"
+            cur_file.status = "added"
+            cur_file.new_mode = line.split()[-1]
         elif line.startswith("deleted file mode "):
-            current_file.status = "deleted"
+            cur_file.status = "deleted"
+            cur_file.old_mode = line.split()[-1]
+        elif line.startswith("old mode "):
+            cur_file.old_mode = line.split()[-1]
+        elif line.startswith("new mode "):
+            cur_file.new_mode = line.split()[-1]
         elif line.startswith("rename from "):
-            current_file.status = "renamed"
-            current_file.old_path = line[len("rename from ") :].strip()
+            cur_file.status = "renamed"
+            cur_file.old_path = _unquote_git_path(line[len("rename from ") :])
         elif line.startswith("rename to "):
-            current_file.status = "renamed"
-            current_file.new_path = line[len("rename to ") :].strip()
-            current_file.language = detect_language(current_file.new_path)
-        elif line.startswith("Binary files ") and line.endswith(" differ"):
-            current_file.is_binary = True
-        elif line == "GIT binary patch":
-            current_file.is_binary = True
+            cur_file.status = "renamed"
+            cur_file.new_path = _unquote_git_path(line[len("rename to ") :])
+            cur_file.language = detect_language(cur_file.new_path)
+        elif (line.startswith("Binary files ") and line.endswith(" differ")) or line == "GIT binary patch":
+            cur_file.is_binary = True
         elif line.startswith("--- "):
-            path = line[4:].strip()
-            if path != "/dev/null":
-                current_file.old_path = _clean_diff_path(path, "a/")
+            p = line[4:].strip()
+            if p != "/dev/null":
+                cur_file.old_path = _strip_diff_prefix(p, "a/")
         elif line.startswith("+++ "):
-            path = line[4:].strip()
-            if path != "/dev/null":
-                current_file.new_path = _clean_diff_path(path, "b/")
-                current_file.language = detect_language(current_file.new_path)
+            p = line[4:].strip()
+            if p != "/dev/null":
+                cur_file.new_path = _strip_diff_prefix(p, "b/")
+                cur_file.language = detect_language(cur_file.new_path)
         elif line.startswith("@@ "):
-            match = _HUNK_HEADER_RE.match(line)
-            if not match:
+            m = _HUNK_HEADER_RE.match(line)
+            if not m:
                 continue
-            old_start = int(match.group(1))
-            # Unified diff omits ",count" when a hunk affects a single line.
-            old_count = int(match.group(2)) if match.group(2) is not None else 1
-            new_start = int(match.group(3))
-            new_count = int(match.group(4)) if match.group(4) is not None else 1
-            header = match.group(5).strip()
-            current_hunk = DiffHunk(
+            old_start = int(m.group(1))
+            # git omits ",1" when a hunk touches a single line.
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            cur_hunk = DiffHunk(
                 old_start=old_start,
                 old_count=old_count,
                 new_start=new_start,
                 new_count=new_count,
-                header=header,
+                header=m.group(5).strip(),
             )
-            current_file.hunks.append(current_hunk)
+            cur_file.hunks.append(cur_hunk)
             old_line = old_start
             new_line = new_start
-        elif current_hunk is not None:
+        elif cur_hunk is not None:
             if line == r"\ No newline at end of file":
                 continue
             if line.startswith("+"):
-                current_hunk.lines.append(
-                    DiffLine(kind="add", content=line[1:], old_lineno=None, new_lineno=new_line)
-                )
+                cur_hunk.lines.append(DiffLine("add", line[1:], None, new_line))
                 new_line += 1
             elif line.startswith("-"):
-                current_hunk.lines.append(
-                    DiffLine(kind="del", content=line[1:], old_lineno=old_line, new_lineno=None)
-                )
+                cur_hunk.lines.append(DiffLine("del", line[1:], old_line, None))
                 old_line += 1
             elif line.startswith(" "):
-                current_hunk.lines.append(
-                    DiffLine(kind="context", content=line[1:], old_lineno=old_line, new_lineno=new_line)
-                )
+                cur_hunk.lines.append(DiffLine("context", line[1:], old_line, new_line))
                 old_line += 1
                 new_line += 1
 
-    _finalize_current()
+    flush()
     return ParsedDiff(
         files=files,
-        ignored_files=ignored_files,
+        ignored_files=ignored,
         truncated=truncated,
         raw_chars=len(raw_diff),
     )
 
 
 def format_diff_for_prompt(parsed: ParsedDiff, max_chars: int = 60000) -> tuple[str, bool]:
-    """Render parsed diff into a line-numbered text block suitable for LLM prompts."""
     chunks: list[str] = []
     size = 0
     truncated = parsed.truncated
 
-    for diff_file in parsed.files:
-        header = f"=== File: {diff_file.path} ({diff_file.status}, {diff_file.language}) ==="
-        block_lines = [header]
-        if diff_file.is_binary:
-            block_lines.append("[binary file]")
+    for f in parsed.files:
+        header = f"--- {f.path} ({f.status}, {f.language}) ---"
+        lines = [header]
+        if f.is_binary:
+            lines.append("[binary file]")
         else:
-            for hunk in diff_file.hunks:
-                hunk_sig = (
-                    f"@@ -{hunk.old_start},{hunk.old_count} "
-                    f"+{hunk.new_start},{hunk.new_count} @@"
-                )
+            for hunk in f.hunks:
+                sig = f"@@ -{hunk.old_start},{hunk.old_count} +{hunk.new_start},{hunk.new_count} @@"
                 if hunk.header:
-                    hunk_sig = f"{hunk_sig} {hunk.header}"
-                block_lines.append(hunk_sig)
-                for diff_line in hunk.lines:
-                    if diff_line.kind == "add":
-                        block_lines.append(f"[L{diff_line.new_lineno}] + {diff_line.content}")
-                    elif diff_line.kind == "del":
-                        block_lines.append(f"[L{diff_line.old_lineno}] - {diff_line.content}")
+                    sig = f"{sig} {hunk.header}"
+                lines.append(sig)
+                for ln in hunk.lines:
+                    if ln.kind == "add":
+                        lines.append(f"[L{ln.new_lineno}] + {ln.content}")
+                    elif ln.kind == "del":
+                        lines.append(f"[L{ln.old_lineno}] - {ln.content}")
                     else:
-                        block_lines.append(f"[L{diff_line.new_lineno}]   {diff_line.content}")
+                        lines.append(f"[L{ln.new_lineno}]   {ln.content}")
 
-        block_text = "\n".join(block_lines) + "\n"
-        if size + len(block_text) > max_chars:
+        block = "\n".join(lines) + "\n"
+        if size + len(block) > max_chars:
             remaining = max_chars - size
             if remaining > len(header) + 20:
-                chunks.append(block_text[:remaining].rstrip() + "\n... [truncated]")
+                chunks.append(block[:remaining].rstrip() + "\n... [truncated]")
             truncated = True
             break
-        chunks.append(block_text)
-        size += len(block_text)
+        chunks.append(block)
+        size += len(block)
 
     return "\n".join(chunks).strip(), truncated

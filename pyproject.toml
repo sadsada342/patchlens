@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "patchlens"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first git diff risk analyzer and Grok/OpenAI-compatible code review CLI"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "tyzhe" }]
-keywords = ["git", "diff", "code-review", "cli", "grok", "static-analysis"]
+keywords = ["git", "diff", "code-review", "cli", "grok", "static-analysis", "sarif"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -30,6 +30,7 @@ dependencies = []
 Homepage = "https://github.com/sadsada342/patchlens"
 Repository = "https://github.com/sadsada342/patchlens"
 Issues = "https://github.com/sadsada342/patchlens/issues"
+Changelog = "https://github.com/sadsada342/patchlens/blob/main/CHANGELOG.md"
 
 [project.scripts]
 patchlens = "patchlens.cli:main"
