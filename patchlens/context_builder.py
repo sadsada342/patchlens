@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Sequence
 
 from patchlens.ast_signals import StructuralSignal
+from patchlens.config import resolve_repo_path
 from patchlens.git_parser import DiffFile, ParsedDiff
 from patchlens.heuristics import Finding
 from patchlens.prompting import build_prompt_diff
@@ -35,7 +36,10 @@ def discover_project_guides(
     used = 0
 
     for rel in candidates:
-        path = repo_root / rel
+        try:
+            path = resolve_repo_path(repo_root, rel)
+        except ValueError:
+            continue
         if not path.is_file():
             continue
         try:
@@ -98,7 +102,10 @@ def extract_hunk_context(
     if context_lines <= 0 or diff_file.is_binary or diff_file.status == "deleted":
         return []
 
-    disk_path = repo_root / diff_file.path
+    try:
+        disk_path = resolve_repo_path(repo_root, diff_file.path)
+    except ValueError:
+        return []
     if not disk_path.is_file():
         return []
     try:
