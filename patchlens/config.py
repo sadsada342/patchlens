@@ -7,6 +7,11 @@ from pathlib import Path
 import re
 from typing import Any
 
+from patchlens.profiles import resolve_profile
+from patchlens.providers import get_provider, is_local_url
+
+DEFAULT_PROVIDER = "xai"
+DEFAULT_PROFILE = "balanced"
 DEFAULT_BASE_URL = "https://api.x.ai/v1"
 DEFAULT_MODEL = "grok-3-mini"
 DEFAULT_LANG = "en"
@@ -14,6 +19,7 @@ DEFAULT_MAX_DIFF_CHARS = 60000
 DEFAULT_TIMEOUT = 60
 DEFAULT_LARGE_DIFF_THRESHOLD = 400
 DEFAULT_LARGE_FILE_THRESHOLD = 250
+DEFAULT_CONTEXT_LINES = 8
 
 CONFIG_FILENAME = ".patchlens.json"
 IGNORE_FILENAME = ".patchlensignore"
@@ -61,6 +67,8 @@ class CustomRuleConfig:
 class Config:
     api_key: str = ""
     api_key_source: str = ""
+    provider: str = DEFAULT_PROVIDER
+    profile: str = DEFAULT_PROFILE
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
     lang: str = DEFAULT_LANG
@@ -73,8 +81,24 @@ class Config:
     large_diff_threshold: int = DEFAULT_LARGE_DIFF_THRESHOLD
     large_file_threshold: int = DEFAULT_LARGE_FILE_THRESHOLD
     custom_rules: list[CustomRuleConfig] = field(default_factory=list)
+    redact_secrets: bool | None = None
+    redact_emails: bool = False
+    redact_patterns: list[str] = field(default_factory=list)
+    min_confidence: float = 0.0
+    no_nits: bool = False
+    context_lines: int = DEFAULT_CONTEXT_LINES
+    include_repo_guides: bool = True
+    guide_files: list[str] = field(default_factory=list)
+    baseline_file: str | None = None
+    custom_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
     config_file: str | None = None
     ignore_file: str | None = None
+
+    @property
+    def should_redact(self) -> bool:
+        if self.redact_secrets is not None:
+            return self.redact_secrets
+        return not is_local_url(self.base_url)
 
 
 def _walk_up_for(start: Path, filename: str) -> Path | None:
@@ -86,7 +110,7 @@ def _walk_up_for(start: Path, filename: str) -> Path | None:
         candidate = cur / filename
         if candidate.is_file():
             return candidate
-        # Don't bleed settings across unrelated parent directories outside a repo.
+        # Stop at the git boundary so unrelated parent folders don't leak config.
         if (cur / ".git").exists():
             return None
         parent = cur.parent
@@ -137,6 +161,14 @@ def _as_pos_int(val: Any, name: str, default: int) -> int:
     return val
 
 
+def _as_nonneg_int(val: Any, name: str, default: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"config '{name}' must be a non-negative integer")
+    return val
+
+
 def _as_str(val: Any, name: str, default: str) -> str:
     if val is None:
         return default
@@ -151,6 +183,25 @@ def _as_str_list(val: Any, name: str, default: list[str]) -> list[str]:
     if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
         raise ValueError(f"config '{name}' must be a list of strings")
     return [x.strip() for x in val if x.strip()]
+
+
+def _as_bool_opt(val: Any, name: str) -> bool | None:
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ValueError(f"config '{name}' must be a boolean")
+    return val
+
+
+def _as_confidence(val: Any, name: str, default: float) -> float:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"config '{name}' must be a number between 0.0 and 1.0")
+    num = float(val)
+    if not (0.0 <= num <= 1.0):
+        raise ValueError(f"config '{name}' must be between 0.0 and 1.0")
+    return num
 
 
 def _parse_severity_overrides(raw: Any) -> dict[str, str]:
@@ -218,6 +269,29 @@ def _parse_custom_rules(raw: Any) -> list[CustomRuleConfig]:
     return rules
 
 
+def _parse_redact_patterns(raw: Any) -> list[str]:
+    patterns = _as_str_list(raw, "redact_patterns", [])
+    for pat in patterns:
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise ValueError(f"invalid regex in redact_patterns '{pat}': {exc}") from exc
+    return patterns
+
+
+def _parse_custom_profiles(raw: Any) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("config 'profiles' must be an object mapping profile names to settings")
+    out: dict[str, dict[str, Any]] = {}
+    for name, body in raw.items():
+        if not isinstance(name, str) or not isinstance(body, dict):
+            raise ValueError("each entry in config 'profiles' must map a string name to an object")
+        out[name.strip().lower()] = dict(body)
+    return out
+
+
 def _resolve_env(*names: str) -> tuple[str | None, str]:
     for name in names:
         val = os.environ.get(name)
@@ -226,15 +300,27 @@ def _resolve_env(*names: str) -> tuple[str | None, str]:
     return None, ""
 
 
+def apply_provider_override(config: Config, provider_name: str, *, model_explicit: bool = False) -> Config:
+    preset = get_provider(provider_name)
+    config.provider = preset.name
+    config.base_url = preset.base_url
+    if not model_explicit:
+        config.model = preset.default_model
+    env_key, env_source = _resolve_env(*preset.env_vars)
+    if env_key:
+        config.api_key = env_key
+        config.api_key_source = env_source
+    elif not preset.requires_key:
+        config.api_key = ""
+        config.api_key_source = "local-no-auth"
+    return config
+
+
 def load_config(
     cwd: Path | str | None = None,
     config_path: Path | str | None = None,
 ) -> Config:
-    """Load config from .patchlens.json, .patchlensignore, and environment variables.
-
-    Env vars override file settings. Ignore patterns from .patchlensignore are
-    appended after config ignore_patterns.
-    """
+    """Load config from .patchlens.json, .patchlensignore, and environment variables."""
     base_dir = Path(cwd) if cwd is not None else Path.cwd()
 
     file_data: dict[str, Any] = {}
@@ -263,36 +349,70 @@ def load_config(
             if pat not in ignore_patterns:
                 ignore_patterns.append(pat)
 
-    file_api_key = _as_str(file_data.get("api_key"), "api_key", "")
-    file_base_url = _as_str(file_data.get("base_url"), "base_url", DEFAULT_BASE_URL)
-    file_model = _as_str(file_data.get("model"), "model", DEFAULT_MODEL)
-    file_lang = _as_str(file_data.get("lang"), "lang", DEFAULT_LANG)
-    file_db_path = file_data.get("db_path")
-    if file_db_path is not None and not isinstance(file_db_path, str):
-        raise ValueError("config 'db_path' must be a string")
+    env_provider, _ = _resolve_env("PATCHLENS_PROVIDER")
+    file_provider = _as_str(file_data.get("provider"), "provider", DEFAULT_PROVIDER).strip().lower()
+    provider_name = (env_provider or file_provider).strip().lower()
+    preset = get_provider(provider_name)
 
-    env_key, env_key_source = _resolve_env("XAI_API_KEY", "GROK_API_KEY", "OPENAI_API_KEY")
+    file_base_url = file_data.get("base_url")
+    if file_base_url is not None and not isinstance(file_base_url, str):
+        raise ValueError("config 'base_url' must be a string")
+    file_model = file_data.get("model")
+    if file_model is not None and not isinstance(file_model, str):
+        raise ValueError("config 'model' must be a string")
+
+    env_base_url, _ = _resolve_env("PATCHLENS_BASE_URL")
+    env_model, _ = _resolve_env("PATCHLENS_MODEL")
+
+    base_url = (env_base_url or file_base_url or preset.base_url).rstrip("/")
+    model = env_model or file_model or preset.default_model
+
+    file_api_key = _as_str(file_data.get("api_key"), "api_key", "")
+    key_candidates = list(preset.env_vars) + [
+        k for k in ("XAI_API_KEY", "GROK_API_KEY", "OPENAI_API_KEY") if k not in preset.env_vars
+    ]
+    env_key, env_key_source = _resolve_env(*key_candidates)
     if env_key:
         api_key = env_key
         api_key_source = env_key_source
     elif file_api_key:
         api_key = file_api_key
         api_key_source = str(resolved_cfg_file) if resolved_cfg_file else "config"
+    elif not preset.requires_key and is_local_url(base_url):
+        api_key = ""
+        api_key_source = "local-no-auth"
     else:
         api_key = ""
         api_key_source = ""
 
-    env_base_url, _ = _resolve_env("PATCHLENS_BASE_URL")
-    env_model, _ = _resolve_env("PATCHLENS_MODEL")
     env_lang, _ = _resolve_env("PATCHLENS_LANG")
     env_db, _ = _resolve_env("PATCHLENS_DB")
+    env_profile, _ = _resolve_env("PATCHLENS_PROFILE")
+
+    custom_profiles = _parse_custom_profiles(file_data.get("profiles"))
+    profile_name = (env_profile or _as_str(file_data.get("profile"), "profile", DEFAULT_PROFILE)).strip().lower()
+    resolve_profile(profile_name, custom_profiles)
+
+    file_db_path = file_data.get("db_path")
+    if file_db_path is not None and not isinstance(file_db_path, str):
+        raise ValueError("config 'db_path' must be a string")
+
+    baseline_file = file_data.get("baseline_file")
+    if baseline_file is not None and not isinstance(baseline_file, str):
+        raise ValueError("config 'baseline_file' must be a string")
+
+    include_guides = _as_bool_opt(file_data.get("include_repo_guides"), "include_repo_guides")
+    redact_emails = _as_bool_opt(file_data.get("redact_emails"), "redact_emails")
+    no_nits = _as_bool_opt(file_data.get("no_nits"), "no_nits")
 
     return Config(
         api_key=api_key,
         api_key_source=api_key_source,
-        base_url=(env_base_url or file_base_url).rstrip("/"),
-        model=env_model or file_model,
-        lang=env_lang or file_lang,
+        provider=provider_name,
+        profile=profile_name,
+        base_url=base_url,
+        model=model,
+        lang=env_lang or _as_str(file_data.get("lang"), "lang", DEFAULT_LANG),
         max_diff_chars=_as_pos_int(file_data.get("max_diff_chars"), "max_diff_chars", DEFAULT_MAX_DIFF_CHARS),
         timeout=_as_pos_int(file_data.get("timeout"), "timeout", DEFAULT_TIMEOUT),
         ignore_patterns=ignore_patterns,
@@ -310,18 +430,41 @@ def load_config(
             DEFAULT_LARGE_FILE_THRESHOLD,
         ),
         custom_rules=_parse_custom_rules(file_data.get("custom_rules")),
+        redact_secrets=_as_bool_opt(file_data.get("redact_secrets"), "redact_secrets"),
+        redact_emails=bool(redact_emails) if redact_emails is not None else False,
+        redact_patterns=_parse_redact_patterns(file_data.get("redact_patterns")),
+        min_confidence=_as_confidence(file_data.get("min_confidence"), "min_confidence", 0.0),
+        no_nits=bool(no_nits) if no_nits is not None else False,
+        context_lines=_as_nonneg_int(file_data.get("context_lines"), "context_lines", DEFAULT_CONTEXT_LINES),
+        include_repo_guides=True if include_guides is None else include_guides,
+        guide_files=_as_str_list(file_data.get("guide_files"), "guide_files", []),
+        baseline_file=baseline_file,
+        custom_profiles=custom_profiles,
         config_file=str(resolved_cfg_file) if resolved_cfg_file else None,
         ignore_file=str(ignore_file) if ignore_file else None,
     )
 
 
-def default_config_template() -> dict[str, Any]:
+def default_config_template(
+    *,
+    provider: str = DEFAULT_PROVIDER,
+    profile: str = DEFAULT_PROFILE,
+) -> dict[str, Any]:
+    preset = get_provider(provider)
+    resolve_profile(profile)
     return {
-        "base_url": DEFAULT_BASE_URL,
-        "model": DEFAULT_MODEL,
+        "provider": preset.name,
+        "profile": profile,
+        "base_url": preset.base_url,
+        "model": preset.default_model,
         "lang": DEFAULT_LANG,
         "max_diff_chars": DEFAULT_MAX_DIFF_CHARS,
         "timeout": DEFAULT_TIMEOUT,
+        "context_lines": DEFAULT_CONTEXT_LINES,
+        "include_repo_guides": True,
+        "redact_secrets": not is_local_url(preset.base_url),
+        "redact_emails": False,
+        "redact_patterns": [],
         "large_diff_threshold": DEFAULT_LARGE_DIFF_THRESHOLD,
         "large_file_threshold": DEFAULT_LARGE_FILE_THRESHOLD,
         "disabled_rules": [],
@@ -331,7 +474,13 @@ def default_config_template() -> dict[str, Any]:
     }
 
 
-def write_config_template(target: Path | str | None = None, *, force: bool = False) -> Path:
+def write_config_template(
+    target: Path | str | None = None,
+    *,
+    force: bool = False,
+    provider: str = DEFAULT_PROVIDER,
+    profile: str = DEFAULT_PROFILE,
+) -> Path:
     dest = Path(target) if target is not None else Path.cwd() / CONFIG_FILENAME
     if dest.is_dir():
         dest = dest / CONFIG_FILENAME
@@ -340,5 +489,6 @@ def write_config_template(target: Path | str | None = None, *, force: bool = Fal
         raise FileExistsError(f"{dest} already exists (use --force to overwrite)")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(default_config_template(), indent=2) + "\n", encoding="utf-8")
+    payload = default_config_template(provider=provider, profile=profile)
+    dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return dest

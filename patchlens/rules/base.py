@@ -28,13 +28,12 @@ _PLACEHOLDER_HINTS = (
     "placeholder",
     "replace_me",
     "sample",
-    "test",
-    "password",
     "xxxx",
     "****",
     "<",
     "${",
 )
+_EXACT_PLACEHOLDERS = frozenset({"password", "passwd", "pass", "secret", "token", "test", "none", "null"})
 
 
 @dataclass(frozen=True)
@@ -113,7 +112,7 @@ def is_comment_line(content: str, language: str) -> bool:
 
 def is_placeholder_secret(value: str) -> bool:
     lowered = value.strip().lower()
-    if len(set(lowered)) <= 2:
+    if len(set(lowered)) <= 2 or lowered in _EXACT_PLACEHOLDERS:
         return True
     return any(hint in lowered for hint in _PLACEHOLDER_HINTS)
 
