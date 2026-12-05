@@ -2,24 +2,27 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- Provider presets (`xai`, `openai`, `ollama`, `lmstudio`, `openrouter`, `deepseek`, `groq`) in `patchlens/providers.py`, including local Ollama `/api/tags` probing (`patchlens providers --probe-ollama`), key-free localhost calls, and input token cost estimates.
+- Review profiles (`balanced`, `no-nits`, `security`, `strict`, `quick`) plus custom profile inheritance in `.patchlens.json`, `--no-nits`, and `--min-confidence`.
+- Pre-flight secret/PII redactor (`patchlens/redactor.py`) and `review --show-payload` / `--dry-run` preview.
+- Structural AST signals (`patchlens/ast_signals.py`) detecting Python public signature changes, removed symbols, removed `test_*` functions, dependency manifest edits, and destructive SQL DDL (`DROP`/`TRUNCATE`).
+- Repo-aware prompt enrichment (`patchlens/context_builder.py`) pulling enclosing Python signatures, surrounding context lines, and local project instruction files (`PATCHLENS.md`, `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`).
+- Baseline management (`patchlens baseline create/status/prune`), safe deterministic autofixer (`patchlens fix`), commit split advisor (`patchlens split`), changelog/release notes generator (`patchlens release`), continuous watcher (`patchlens watch`), interactive setup wizard (`patchlens setup`), and interactive finding triage (`patchlens triage`).
+- Localhost browser diff & note review workbench (`patchlens ui`) backed by SQLite `review_notes` and `file_reviews` tables.
+- Git `pre-push` hook support (`patchlens hook install --type pre-push`), GitHub Actions annotation format (`--format github`), shell completions (`patchlens completions {bash,zsh,powershell}`), and bare `patchlens` repository status summary.
+
+### Changed
+- Upgraded `doctor` output to show active provider, profile, redaction state, discovered guide files, baseline status, and both git hooks.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
-- Split static checks into `patchlens/rules/` (`secrets`, `security`, `quality`, `size`, `custom`) while keeping `patchlens.heuristics` as a compatibility re-export.
-- New rules: `high-entropy-secret` (Shannon entropy check on secret-like assignments), `unsafe-deserialization` (`pickle`/`marshal`/`yaml.load`), `sql-string-format`, `tls-verify-disabled`, `xss-sink`, `weak-hash`, `mutable-default-arg`, `broad-ignore`, and `missing-tests`.
-- `.patchlensignore` discovery alongside `.patchlens.json`, plus `disabled_rules`, `severity_overrides`, and user-defined regex `custom_rules`.
-- Inline suppressions via `# patchlens: ignore` and `# patchlens: ignore[rule-a, rule-b]`.
-- `patchlens/metrics.py` for language churn breakdown, branch delta, and top changed-file hotspots.
-- `patchlens/prompting.py` to prioritize risky/source files before `max_diff_chars` truncation and provide `--offline` fallbacks for `commit` and `pr`.
-- SARIF 2.1.0 output (`--format sarif`) for GitHub Code Scanning integration.
-- New CLI commands and flags: `rules`, `hook {install,uninstall,status}`, `doctor`, `review --min-severity`, `review --disable-rule`, and `history --branch/--risk/--stats/--delete/--prune`.
-
-### Changed
-- Improved `git_parser.py` path handling for octal-escaped non-ASCII filenames and file modes.
-- Split monolithic test file into per-module test files under `tests/` with diff fixtures.
+- Modular `patchlens/rules/` package, inline `# patchlens: ignore` suppressions, `.patchlensignore`, custom regex rules, `patchlens/metrics.py`, `patchlens/prompting.py`, `patchlens/hooks.py`, SARIF 2.1.0 output, and `rules`/`hook`/`doctor` commands.
 
 ## [0.1.0] - 2026-12-06
 
 ### Added
 - Initial release with zero runtime dependencies.
-- Config loader (`.patchlens.json` + env vars), unified diff parser, offline heuristics, xAI Grok / OpenAI-compatible HTTP client with 429/5xx backoff, SQLite history store, and `text`/`json`/`markdown`/`html` reporters.

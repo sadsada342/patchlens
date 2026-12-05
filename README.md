@@ -1,12 +1,12 @@
 # patchlens
 
-`patchlens` is a local-first Git diff risk scanner and code review CLI built on the Python 3.10+ standard library.
+`patchlens` is a local-first Git diff guardian, reviewer, and commit/release workbench built purely on the Python 3.10+ standard library.
 
-It runs static checks locally before anything leaves your machine, computes diff churn and branch hotspots, and optionally sends prioritized hunks to xAI Grok or any OpenAI-compatible `/chat/completions` endpoint for deeper review, commit messages, and PR drafts.
+It scans diffs offline for leaked credentials, unsafe code, and breaking API/schema changes; lets you inspect patches in a local browser UI (`patchlens ui`) or triage interactively (`patchlens triage`); and optionally routes redacted, context-enriched diffs to local Ollama/LM Studio models or xAI Grok / OpenAI-compatible APIs without nagging style nits.
 
 ## Why zero dependencies
 
-A tool that sits in `pre-commit` hooks and CI pipelines shouldn't break because a transitive dependency updated or a virtualenv wasn't activated. `patchlens` uses `subprocess`, `urllib.request`, `sqlite3`, and `argparse` only.
+A tool sitting inside `pre-commit` hooks, `pre-push` checks, and CI shouldn't break over virtualenv state or third-party transitive packages. Everything runs on Python's stdlib (`ast`, `http.server`, `sqlite3`, `subprocess`, `urllib.request`).
 
 ## Install
 
@@ -26,90 +26,117 @@ python -m patchlens --help
 
 ## Quick start
 
-Check staged changes locally (exit code `2` if risk is `HIGH`):
+Run the 4-step setup wizard (writes `.patchlens.json` without storing keys):
+
+```bash
+patchlens setup
+```
+
+Check staged changes locally (exit code `2` on `HIGH` risk):
 
 ```bash
 patchlens review --staged --offline --fail-on high
 ```
 
-Install the local pre-commit hook:
+Preview the exact redacted payload and estimated token cost before sending anything to a remote API:
 
 ```bash
-patchlens hook install --fail-on high
+patchlens review --staged --show-payload
 ```
 
-Run an AI-assisted review against `main` using Grok:
+Run an online review with zero style nits using Grok or local Ollama:
 
 ```bash
 export XAI_API_KEY="xai-..."
-patchlens review --range main..HEAD --format markdown
+patchlens review --range main..HEAD --profile no-nits
+
+# Or run 100% locally via Ollama (no API key needed)
+patchlens review --staged --provider ollama
 ```
+
+Open the local browser diff workbench (binds to `127.0.0.1` only):
+
+```bash
+patchlens ui
+```
+
+Interactively ignore, baseline, or fix findings from the terminal:
+
+```bash
+patchlens triage
+```
+
+## Key capabilities
+
+- **Local-first safety**: `review --offline`, `fix`, `triage`, `baseline`, `split`, `watch`, `ui`, `commit --offline`, `pr --offline`, and `release --offline` all run without network access.
+- **Pre-flight secret redaction**: automatically masks PEM private keys, API tokens, JWTs, DB connection passwords, and custom patterns before sending diffs to remote providers (`--show-payload` lets you verify first).
+- **Zero-nit review profiles**: built-in `balanced`, `no-nits`, `security`, `strict`, and `quick` profiles plus `--min-confidence` and `--no-nits`.
+- **Repo-aware context & AST signals**: flags Python public signature changes, removed symbols, removed tests, dependency manifest edits, and destructive SQL (`DROP`/`TRUNCATE`), and pulls `PATCHLENS.md` / `AGENTS.md` / `CLAUDE.md` / `.cursorrules` into LLM prompts.
+- **Multi-provider presets**: `xai`, `openai`, `ollama`, `lmstudio`, `openrouter`, `deepseek`, `groq`.
+- **Output formats**: ANSI `text`, `json`, `markdown`, standalone `html`, `sarif` (2.1.0), and `github` workflow annotations.
 
 ## Configuration
 
-`patchlens` walks upward from the working directory looking for `.patchlens.json` and `.patchlensignore`, stopping at the `.git` root. Environment variables always win over file values.
-
-Create a starter config:
-
-```bash
-patchlens init
-```
+`patchlens` walks upward from the current directory looking for `.patchlens.json` and `.patchlensignore`, stopping at `.git`. Environment variables override file values.
 
 | Environment variable | Overrides | Default |
 | --- | --- | --- |
-| `XAI_API_KEY`, `GROK_API_KEY`, `OPENAI_API_KEY` | `api_key` (checked in this order) | `""` |
+| `PATCHLENS_PROVIDER` | `provider` | `xai` |
+| `PATCHLENS_PROFILE` | `profile` | `balanced` |
+| `XAI_API_KEY`, `GROK_API_KEY`, `OPENAI_API_KEY` | `api_key` (or provider-specific env var) | `""` |
 | `PATCHLENS_BASE_URL` | `base_url` | `https://api.x.ai/v1` |
 | `PATCHLENS_MODEL` | `model` | `grok-3-mini` |
 | `PATCHLENS_LANG` | `lang` | `en` |
 | `PATCHLENS_DB` | `db_path` | `~/.patchlens/history.db` |
 
-See [examples/patchlens.json](examples/patchlens.json) for custom regex rules, severity overrides, and disabled rules.
+See [examples/patchlens.json](examples/patchlens.json) for custom rules, redaction patterns, severity overrides, and profiles.
 
-## Commands
+## Command overview
 
 ```text
-patchlens review [--staged | --range REV] [--offline] [--format text|json|markdown|html|sarif]
-                 [--output FILE] [--fail-on medium|high] [--min-severity low|medium|high]
-                 [--disable-rule RULE_ID] [--no-color] [--model MODEL] [--no-save]
-
-patchlens commit [--staged] [--offline] [--apply] [--model MODEL]
-patchlens pr     [--base main] [--offline] [--output FILE] [--model MODEL]
-patchlens history [--limit N] [--branch NAME] [--risk low|medium|high] [--stats]
-                  [--show ID] [--delete ID] [--prune KEEP]
-patchlens rules  [--show RULE_ID] [--json]
-patchlens hook   {install [--fail-on medium|high] [--force] | uninstall | status}
+patchlens                          Show local repo status and quick commands
+patchlens review   [options]       Scan diff statically and/or via LLM
+patchlens ui       [options]       Launch localhost browser diff & note workbench
+patchlens triage   [options]       Interactively ignore, baseline, or fix findings
+patchlens fix      [--apply]       Preview or apply safe deterministic fixes
+patchlens watch    [options]       Watch working tree / staged changes continuously
+patchlens split    [--staged]      Suggest clean Conventional Commit splits
+patchlens baseline {create|status|prune}
+patchlens commit   [--staged] [--offline] [--apply]
+patchlens pr       [--base main] [--offline] [--output FILE]
+patchlens release  [--from TAG] [--version VER] [--offline]
+patchlens history  [--branch B] [--risk R] [--stats] [--show ID] [--delete ID] [--prune N]
+patchlens rules    [--show ID] [--json]
+patchlens providers [--probe-ollama]
+patchlens hook     {install|uninstall|status} [--type pre-commit|pre-push]
 patchlens doctor
-patchlens init   [--force]
+patchlens setup
+patchlens init     [--provider P] [--profile P] [--force]
+patchlens completions {bash|zsh|powershell}
 ```
-
-## Inline suppressions
-
-Skip a specific line when a match is intentional:
-
-```python
-legacy_token = load_fixture()  # patchlens: ignore[secret-key]
-```
-
-Or suppress all rules on that line with `# patchlens: ignore` (or `// patchlens: ignore` in JS/TS/Go/C-style files).
 
 ## Architecture
 
 ```text
-git diff ──▶ git_parser.py ──▶ metrics.py ──┐
-                  │                         ├──▶ rules/ ──▶ reporter.py (text/json/md/html/sarif)
-                  └──▶ prompting.py ────────┼──▶ llm_client.py (/chat/completions)
-                                            └──▶ storage.py (~/.patchlens/history.db)
+git diff ──▶ git_parser.py ──▶ metrics.py / ast_signals.py ──▶ rules/ ──▶ baseline.py
+                  │                                                  │
+                  ▼                                                  ▼
+          context_builder.py ──▶ redactor.py ──▶ llm_client.py   reporter.py / webui.py
+                                                       │             │
+                                                       └────▶ storage.py (~/.patchlens/history.db)
 ```
 
-More details:
+Detailed guides:
 
-- Built-in and custom rules: [docs/rules.md](docs/rules.md)
-- CI exit codes and GitHub SARIF upload: [docs/ci-integration.md](docs/ci-integration.md)
-- Release notes: [CHANGELOG.md](CHANGELOG.md)
+- Providers, Ollama setup, and secret redaction: [docs/providers.md](docs/providers.md)
+- Browser UI, interactive triage, baseline, autofix, and split advisor: [docs/webui-and-triage.md](docs/webui-and-triage.md)
+- Static rules and inline suppressions: [docs/rules.md](docs/rules.md)
+- Git hooks, exit codes, and GitHub SARIF/annotations: [docs/ci-integration.md](docs/ci-integration.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
 
 ## Limitations
 
-Static checks operate on unified diff hunks, not a full-program AST or cross-file taint graph. That keeps runs fast on large repos, at the cost of missing vulnerabilities that require whole-file context or span unchanged lines. Use `--offline` as a fast sanity check, not a replacement for dedicated SAST or dependency scanners.
+Static checks inspect unified diff hunks, and AST structural diffing currently parses Python files only. Cross-file taint tracking and full-program type checking belong in dedicated SAST tools or language compilers; `patchlens` is built to catch common footguns quickly before commit or PR review.
 
 ## Tests
 
