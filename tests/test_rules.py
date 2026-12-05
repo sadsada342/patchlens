@@ -140,3 +140,45 @@ class TestRules(unittest.TestCase):
         self.assertIn("missing-tests", rule_ids)
         self.assertIn("no-print", rule_ids)
         self.assertEqual(calculate_risk_level(report.findings), "MEDIUM")
+
+    def test_precision_and_recall_edge_cases(self) -> None:
+        raw = "\n".join(
+            [
+                "diff --git a/edge.py b/edge.py",
+                "--- a/edge.py",
+                "+++ b/edge.py",
+                "@@ -1,5 +1,11 @@",
+                " def run(cmd):",
+                "+    model.eval()",
+                '+    msg = "console.log(\'not js\')"',
+                "     subprocess.run(",
+                "         cmd,",
+                "-        shell=False,",
+                "+        shell=True,",
+                "     )",
+                "+    data = yaml.load(raw)  # SafeLoader",
+                "+    try: pass",
+                "+    except: pass",
+                "+    PASSWORD = 'pass phrase 123'",
+                "+    DB_PASS = 'MyP@ss<word99!'",
+                "diff --git a/env.sh b/env.sh",
+                "--- a/env.sh",
+                "+++ b/env.sh",
+                "@@ -1 +1,3 @@",
+                " # cfg",
+                "+export NODE_TLS_REJECT_UNAUTHORIZED=0",
+                "+DB_PASSWORD=RealProdPass99!",
+            ]
+        )
+        findings = analyze_diff(parse_unified_diff(raw)).findings
+        by_rule = {}
+        for f in findings:
+            by_rule.setdefault(f.rule_id, []).append(f)
+
+        self.assertNotIn("dangerous-eval", by_rule)
+        self.assertNotIn("console-log", by_rule)
+        self.assertIn("subprocess-shell-true", by_rule)
+        self.assertIn("unsafe-deserialization", by_rule)
+        self.assertIn("bare-except", by_rule)
+        self.assertEqual(len(by_rule.get("hardcoded-password", [])), 3)
+        self.assertIn("tls-verify-disabled", by_rule)

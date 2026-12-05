@@ -85,3 +85,55 @@ class TestAstSignalsAndContext(unittest.TestCase):
             )
             self.assertIn("=== Structural Signals ===", enriched)
             self.assertIn("Enclosing definitions:", enriched)
+
+    def test_guides_block_traversal_and_range_and_deleted_py_signals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret_outside = root / "outside.txt"
+            secret_outside.write_text("TOP_SECRET_FILE", encoding="utf-8")
+
+            repo = root / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "mod.py").write_text(
+                "def greet(name='world'):\n    return name\n",
+                encoding="utf-8",
+            )
+            (repo / "obsolete.py").write_text(
+                "def old_api():\n    return 1\n\ndef test_old_api():\n    assert True\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: base")
+
+            # Change async/default, delete obsolete.py, add SQL comment + TRUNCATE without TABLE in feat branch
+            (repo / "mod.py").write_text(
+                "async def greet(name):\n    return name\n",
+                encoding="utf-8",
+            )
+            (repo / "obsolete.py").unlink()
+            (repo / "migrations").mkdir()
+            (repo / "migrations" / "003.sql").write_text(
+                "-- DROP TABLE only_in_comment;\nTRUNCATE users;\n",
+                encoding="utf-8",
+            )
+            _git(repo, "checkout", "-b", "feat/changes")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "feat: break greet and truncate")
+
+            guides, loaded = discover_project_guides(
+                repo,
+                extra_files=[str(secret_outside), "../outside.txt"],
+            )
+            self.assertEqual(loaded, [])
+            self.assertNotIn("TOP_SECRET_FILE", guides)
+
+            parsed_range = parse_unified_diff(get_git_diff(repo, rev_range="main..HEAD"))
+            sigs = analyze_structural_signals(parsed_range, repo_root=repo, rev_range="main..HEAD")
+            kinds = [s.kind for s in sigs]
+            self.assertIn("signature-changed", kinds)
+            self.assertIn("symbol-removed", kinds)
+            self.assertIn("test-removed", kinds)
+            self.assertEqual(kinds.count("destructive-sql"), 1)

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 from patchlens.git_parser import (
     detect_language,
     format_diff_for_prompt,
+    get_git_diff,
+    get_status_fingerprint,
     parse_unified_diff,
     should_ignore,
 )
@@ -121,3 +126,44 @@ class TestGitParser(unittest.TestCase):
         prompt_text, prompt_trunc = format_diff_for_prompt(full, max_chars=60)
         self.assertTrue(prompt_trunc)
         self.assertIn("[truncated]", prompt_text)
+
+    def test_hunk_content_with_triple_dash_and_plus_does_not_corrupt_header(self) -> None:
+        raw = "\n".join(
+            [
+                "diff --git a/queries.sql b/queries.sql",
+                "--- a/queries.sql",
+                "+++ b/queries.sql",
+                "@@ -1,2 +1,3 @@",
+                " SELECT 1;",
+                "--- old comment",
+                "+++ x",
+                "+eval(user_input)",
+            ]
+        )
+        parsed = parse_unified_diff(raw)
+        self.assertEqual(parsed.file_count, 1)
+        f = parsed.files[0]
+        self.assertEqual(f.path, "queries.sql")
+        self.assertEqual(f.language, "sql")
+        self.assertEqual(len(f.hunks[0].lines), 4)
+        self.assertEqual(f.hunks[0].lines[1].content, "-- old comment")
+        self.assertEqual(f.hunks[0].lines[2].content, "++ x")
+        self.assertEqual(f.hunks[0].lines[3].content, "eval(user_input)")
+
+    def test_rejects_git_flag_injection_and_staged_fingerprint_ignores_unstaged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            with self.assertRaises(ValueError):
+                get_git_diff(repo, rev_range="--output=" + str(repo / "pwn.txt"))
+
+            fp1 = get_status_fingerprint(repo, staged=True)
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            fp2 = get_status_fingerprint(repo, staged=True)
+            self.assertEqual(fp1, fp2)
