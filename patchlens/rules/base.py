@@ -14,7 +14,7 @@ RiskLevel = Literal["LOW", "MEDIUM", "HIGH"]
 SEVERITY_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3}
 
 _SUPPRESS_RE = re.compile(
-    r"(?:#|//)\s*patchlens\s*:\s*ignore(?:\[([^\]]+)\])?",
+    r"(?:#|//|--|/\*|<!--)\s*patchlens\s*:\s*ignore(?:\[([^\]]+)\])?",
     re.IGNORECASE,
 )
 
@@ -30,9 +30,9 @@ _PLACEHOLDER_HINTS = (
     "sample",
     "xxxx",
     "****",
-    "<",
-    "${",
 )
+_PLACEHOLDER_WRAP_RE = re.compile(r"^(?:<[^>\s]{1,64}>|\{[^}\s]{1,64}\}|\[[^\]\s]{1,64}\])$")
+_ENV_TEMPLATE_RE = re.compile(r"\$\{[A-Za-z0-9_.-]{1,64}\}")
 _EXACT_PLACEHOLDERS = frozenset({"password", "passwd", "pass", "secret", "token", "test", "none", "null"})
 
 
@@ -113,6 +113,8 @@ def is_comment_line(content: str, language: str) -> bool:
 def is_placeholder_secret(value: str) -> bool:
     lowered = value.strip().lower()
     if len(set(lowered)) <= 2 or lowered in _EXACT_PLACEHOLDERS:
+        return True
+    if _PLACEHOLDER_WRAP_RE.match(lowered) or _ENV_TEMPLATE_RE.search(value.strip()):
         return True
     return any(hint in lowered for hint in _PLACEHOLDER_HINTS)
 

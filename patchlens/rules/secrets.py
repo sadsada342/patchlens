@@ -43,6 +43,7 @@ _KNOWN_TOKEN_RE = re.compile(
         | sk_live_[0-9A-Za-z]{20,}
         | rk_live_[0-9A-Za-z]{20,}
         | gh[pousr]_[A-Za-z0-9]{20,}
+        | github_pat_[A-Za-z0-9_]{20,}
         | AKIA[0-9A-Z]{16}
         | xox[baprs]-[A-Za-z0-9-]{10,}
         | AIza[0-9A-Za-z_-]{35}
@@ -57,6 +58,13 @@ _GENERIC_SECRET_ASSIGN_RE = re.compile(
     (["'])([A-Za-z0-9_/+=-]{16,})\1
     """
 )
+_UNQUOTED_SECRET_ASSIGN_RE = re.compile(
+    r"""(?ix)
+    \b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret)\b
+    \s*[:=]\s*
+    (?![\"'])([A-Za-z0-9_/+=-]{16,})
+    """
+)
 _SUSPICIOUS_VAR_ASSIGN_RE = re.compile(
     r"""(?ix)
     \b[A-Za-z0-9_]*(?:secret|token|key|credential|signing|bearer)[A-Za-z0-9_]*\b
@@ -68,17 +76,27 @@ _PASSWORD_ASSIGN_RE = re.compile(
     r"""(?ix)
     \b(?:password|passwd|db_password|db_pass)\b
     \s*[:=]\s*
-    (["'])([^"'\s]{4,})\1
+    (["'])([^"'\r\n]{4,})\1
+    """
+)
+_UNQUOTED_PASSWORD_RE = re.compile(
+    r"""(?ix)
+    \b(?:password|passwd|db_password|db_pass)\b
+    \s*[:=]\s*
+    (?![\"'])([^\s#\"'\r\n]{4,})
     """
 )
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HEX_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_NON_SECRET_UNQUOTED = frozenset({"true", "false", "null", "none", "env", "required", "optional"})
 
 
 def _looks_non_secret_value(val: str) -> bool:
     if is_placeholder_secret(val):
         return True
-    if val.startswith(("http://", "https://", "/", "./")):
+    if val.startswith(("http://", "https://", "/", "./", "$", "os.", "env.")):
+        return True
+    if "(" in val or "[" in val or val.lower() in _NON_SECRET_UNQUOTED:
         return True
     if _UUID_RE.match(val) or _HEX_40_RE.match(val):
         return True
@@ -141,7 +159,7 @@ def check(ctx: RuleContext) -> list[Finding]:
                         )
                     )
                     matched_secret_key = True
-                elif (gen := _GENERIC_SECRET_ASSIGN_RE.search(content)) and not is_placeholder_secret(gen.group(2)):
+                elif (gen := _GENERIC_SECRET_ASSIGN_RE.search(content)) and not _looks_non_secret_value(gen.group(2)):
                     findings.append(
                         Finding(
                             rule_id="secret-key",
@@ -149,6 +167,19 @@ def check(ctx: RuleContext) -> list[Finding]:
                             file_path=diff_file.path,
                             line=line_no,
                             message="Hardcoded API key or token assignment.",
+                            suggestion="Move secret values to environment variables or a secret store.",
+                            snippet=snippet,
+                        )
+                    )
+                    matched_secret_key = True
+                elif (ugen := _UNQUOTED_SECRET_ASSIGN_RE.search(content)) and not _looks_non_secret_value(ugen.group(1)):
+                    findings.append(
+                        Finding(
+                            rule_id="secret-key",
+                            severity="high",
+                            file_path=diff_file.path,
+                            line=line_no,
+                            message="Hardcoded unquoted API key or token assignment.",
                             suggestion="Move secret values to environment variables or a secret store.",
                             snippet=snippet,
                         )
@@ -185,5 +216,19 @@ def check(ctx: RuleContext) -> list[Finding]:
                             snippet=snippet,
                         )
                     )
+                else:
+                    upw_match = _UNQUOTED_PASSWORD_RE.search(content)
+                    if upw_match and not _looks_non_secret_value(upw_match.group(1)):
+                        findings.append(
+                            Finding(
+                                rule_id="hardcoded-password",
+                                severity="high",
+                                file_path=diff_file.path,
+                                line=line_no,
+                                message="Possible hardcoded unquoted password value.",
+                                suggestion="Read passwords from environment variables or a vault.",
+                                snippet=snippet,
+                            )
+                        )
 
     return findings

@@ -62,7 +62,7 @@ RULES: tuple[RuleMeta, ...] = (
 
 _SKIP_LANGS = {"markdown", "text"}
 
-_EVAL_EXEC_RE = re.compile(r"\b(eval|exec)\s*\(")
+_EVAL_EXEC_RE = re.compile(r"(?<![.\w])(eval|exec)\s*\(")
 _SUBPROCESS_CALL_RE = re.compile(r"\bsubprocess\.(?:run|Popen|call|check_call|check_output)\b|\bPopen\s*\(")
 _SHELL_TRUE_RE = re.compile(r"\bshell\s*=\s*True\b")
 _OS_SYSTEM_RE = re.compile(r"\bos\.system\s*\(")
@@ -79,10 +79,74 @@ _SQL_EXEC_RE = re.compile(
     """
 )
 _TLS_FALSE_RE = re.compile(
-    r"\bverify\s*=\s*False\b|ssl\._create_unverified_context\b|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\"']0[\"']"
+    r"\bverify\s*=\s*False\b|ssl\._create_unverified_context\b|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\"']?0[\"']?(?:\b|$)"
 )
 _XSS_SINK_RE = re.compile(r"\bdangerouslySetInnerHTML\b|\.innerHTML\s*=|\bdocument\.write\s*\(")
 _WEAK_HASH_RE = re.compile(r"\bhashlib\.(?:md5|sha1)\s*\(")
+
+
+def _strip_py_comment(line: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote:
+            if ch == "\\" and quote in {"'", '"'}:
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _yaml_call_has_safe_loader(hunk_lines: list, start_idx: int) -> bool:
+    """Inspect yaml.load(...) across multiline arguments (ignoring Python comments)."""
+    m = _YAML_LOAD_RE.search(hunk_lines[start_idx].content)
+    if not m:
+        return False
+
+    depth = 0
+    started = False
+    parts: list[str] = []
+    for offset in range(12):
+        pos = start_idx + offset
+        if pos >= len(hunk_lines):
+            break
+        ln = hunk_lines[pos]
+        if ln.kind == "del":
+            continue
+        code = _strip_py_comment(ln.content)
+        segment = code[m.start() :] if offset == 0 else code
+        parts.append(segment)
+
+        in_quote: str | None = None
+        esc = False
+        for ch in segment:
+            if esc:
+                esc = False
+                continue
+            if in_quote:
+                if ch == "\\":
+                    esc = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in {"'", '"'}:
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+                started = True
+            elif ch == ")":
+                depth -= 1
+                if started and depth <= 0:
+                    return bool(_YAML_SAFE_RE.search(" ".join(parts)))
+    return bool(_YAML_SAFE_RE.search(" ".join(parts)))
 
 
 def check(ctx: RuleContext) -> list[Finding]:
@@ -93,13 +157,16 @@ def check(ctx: RuleContext) -> list[Finding]:
             continue
 
         for hunk in diff_file.hunks:
-            # Keep a short window after subprocess.* so multiline kwargs still trigger shell=True.
+            # Keep a short window after subprocess.* (including context lines) so multiline kwargs catch shell=True.
             subprocess_lookback = 0
 
-            for diff_line in hunk.lines:
+            for idx, diff_line in enumerate(hunk.lines):
                 if diff_line.kind != "add":
-                    if subprocess_lookback > 0 and diff_line.kind == "context":
-                        subprocess_lookback -= 1
+                    if diff_line.kind == "context":
+                        if diff_file.language == "python" and _SUBPROCESS_CALL_RE.search(diff_line.content):
+                            subprocess_lookback = 6
+                        elif subprocess_lookback > 0:
+                            subprocess_lookback -= 1
                     continue
 
                 content = diff_line.content
@@ -208,7 +275,7 @@ def check(ctx: RuleContext) -> list[Finding]:
                                 snippet=snippet,
                             )
                         )
-                    elif _YAML_LOAD_RE.search(content) and not _YAML_SAFE_RE.search(content):
+                    elif _YAML_LOAD_RE.search(content) and not _yaml_call_has_safe_loader(hunk.lines, idx):
                         findings.append(
                             Finding(
                                 rule_id="unsafe-deserialization",

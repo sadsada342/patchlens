@@ -57,7 +57,7 @@ _SKIP_LANGS = {"markdown", "text"}
 _BREAKPOINT_RE = re.compile(r"\bbreakpoint\s*\(|\bi?pdb\.set_trace\s*\(")
 _JS_DEBUGGER_RE = re.compile(r"^\s*debugger\s*;?\s*(?://.*)?$")
 _CONSOLE_LOG_RE = re.compile(r"\bconsole\.log\s*\(")
-_BARE_EXCEPT_RE = re.compile(r"^\s*except\s*:\s*(?:#.*)?$")
+_BARE_EXCEPT_RE = re.compile(r"^\s*except\s*:(?:\s*.*)?$")
 _MUTABLE_DEFAULT_RE = re.compile(r"^\s*(?:async\s+)?def\s+\w+\([^)]*=\s*(?:\[\s*\]|\{\s*\})")
 _TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 _BROAD_NOQA_RE = re.compile(r"#\s*noqa\b(?!\s*:)")
@@ -141,7 +141,7 @@ def check(ctx: RuleContext) -> list[Finding]:
                         )
                     )
 
-                if _CONSOLE_LOG_RE.search(content):
+                if diff_file.language in {"javascript", "typescript"} and _CONSOLE_LOG_RE.search(content):
                     findings.append(
                         Finding(
                             rule_id="console-log",
