@@ -45,6 +45,8 @@ raw = yaml.load(fixture, Loader=Loader)  # patchlens: ignore[unsafe-deserializat
 
 Multiple rule IDs can be comma-separated (`# patchlens: ignore[rule-a, rule-b]`), or omit the brackets (`# patchlens: ignore`) to silence all rules on that line. `// patchlens: ignore` works for C-style languages.
 
+To insert inline comments or add findings to `.patchlens-baseline.json` interactively, run `patchlens triage`.
+
 ## Custom regex rules
 
 Add project-specific rules in `.patchlens.json`:

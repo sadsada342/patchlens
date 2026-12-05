@@ -10,15 +10,32 @@
 | `1` | CLI usage error, git failure, missing API key in online mode, or API request error |
 | `2` | Overall risk met or exceeded `--fail-on` (`medium` or `high`) |
 
-## Local pre-commit hook
+## Local git hooks (`pre-commit` and `pre-push`)
 
-Install into `.git/hooks/pre-commit`:
+Install into `.git/hooks/pre-commit` or `.git/hooks/pre-push`:
 
 ```bash
-patchlens hook install --fail-on high
+patchlens hook install --type pre-commit --fail-on high
+patchlens hook install --type pre-push --fail-on medium
+patchlens hook status --type pre-push
 ```
 
-If `.git/hooks/pre-commit` already exists, `patchlens` appends a fenced block (`# >>> patchlens pre-commit >>>` ... `# <<< patchlens pre-commit <<<`) and leaves your existing commands intact. Running `patchlens hook uninstall` removes only that block.
+Existing custom hook files are preserved: `patchlens` appends a fenced block (`# >>> patchlens pre-commit >>>` ... `# <<< patchlens pre-commit <<<`) and `patchlens hook uninstall` removes only that block.
+
+## GitHub Actions annotations (`--format github`)
+
+Emit inline PR diff annotations without uploading a SARIF file:
+
+```yaml
+- name: Annotate PR diff with patchlens
+  run: |
+    python -m patchlens review \
+      --range origin/${{ github.base_ref }}..HEAD \
+      --offline \
+      --no-save \
+      --format github \
+      --fail-on high
+```
 
 ## GitHub Actions (SARIF)
 

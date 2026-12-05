@@ -1,9 +1,18 @@
 {
+  "provider": "xai",
+  "profile": "no-nits",
   "base_url": "https://api.x.ai/v1",
   "model": "grok-3-mini",
   "lang": "en",
   "max_diff_chars": 60000,
   "timeout": 60,
+  "context_lines": 8,
+  "include_repo_guides": true,
+  "redact_secrets": true,
+  "redact_emails": false,
+  "redact_patterns": [
+    "INTERNAL-[0-9]{6}"
+  ],
   "large_diff_threshold": 400,
   "large_file_threshold": 250,
   "disabled_rules": [
@@ -19,6 +28,13 @@
     "build/*",
     "fixtures/*"
   ],
+  "profiles": {
+    "ci-strict": {
+      "extends": "security",
+      "min_confidence": 0.8,
+      "fail_on": "medium"
+    }
+  },
   "custom_rules": [
     {
       "id": "no-raw-print",

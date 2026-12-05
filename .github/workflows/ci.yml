@@ -26,6 +26,9 @@ jobs:
 
       - name: Smoke check CLI subcommands
         run: |
+          python -m patchlens
           python -m patchlens --version
           python -m patchlens --help
           python -m patchlens rules --no-color
+          python -m patchlens providers --no-color
+          python -m patchlens doctor --no-color
