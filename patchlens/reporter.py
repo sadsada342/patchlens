@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import html
 import json
 import os
 from typing import Any, Literal, Mapping, Sequence
 
 from patchlens import __version__
+from patchlens.ast_signals import StructuralSignal
 from patchlens.config import CustomRuleConfig
 from patchlens.git_parser import ParsedDiff
 from patchlens.heuristics import BUILTIN_RULES, HeuristicReport, RiskLevel, RuleMeta
 from patchlens.llm_client import LLMReviewResult
 from patchlens.metrics import DiffMetrics
+from patchlens.providers import ProviderPreset
+from patchlens.redactor import RedactionResult
+from patchlens.splitter import CommitGroup
 from patchlens.storage import HistoryRecord, HistoryStats
 
 _ANSI_RESET = "\033[0m"
@@ -41,6 +45,9 @@ class ReviewBundle:
     risk_level: RiskLevel
     record_id: int | None = None
     metrics: DiffMetrics | None = None
+    signals: list[StructuralSignal] = field(default_factory=list)
+    baselined_count: int = 0
+    redaction: RedactionResult | None = None
 
 
 def compute_overall_risk(
@@ -136,9 +143,12 @@ def _bundle_to_dict(bundle: ReviewBundle) -> dict[str, Any]:
             "ignored_files": bundle.parsed_diff.ignored_files,
             "truncated": bundle.parsed_diff.truncated,
             "suppressed": bundle.heuristics.stats.get("suppressed", 0),
+            "baselined": bundle.baselined_count,
+            "redacted": bundle.redaction.count if bundle.redaction else 0,
         },
         "summary": bundle.llm_review.summary if bundle.llm_review else "",
         "heuristic_findings": [asdict(f) for f in bundle.heuristics.findings],
+        "structural_signals": [asdict(s) for s in bundle.signals],
         "llm_comments": [asdict(c) for c in bundle.llm_review.comments] if bundle.llm_review else [],
     }
     if bundle.metrics is not None:
@@ -170,16 +180,28 @@ def _render_text(bundle: ReviewBundle, *, no_color: bool) -> str:
         lines.append(f"Languages: {lang_summary} | Branch delta: {bundle.metrics.branch_delta:+d}")
 
     suppressed = bundle.heuristics.stats.get("suppressed", 0)
-    if bundle.parsed_diff.ignored_files or suppressed:
-        parts = []
-        if bundle.parsed_diff.ignored_files:
-            parts.append(f"{len(bundle.parsed_diff.ignored_files)} ignored file(s)")
-        if suppressed:
-            parts.append(f"{suppressed} suppressed finding(s)")
-        lines.append("Filtered: " + ", ".join(parts))
+    filter_parts: list[str] = []
+    if bundle.parsed_diff.ignored_files:
+        filter_parts.append(f"{len(bundle.parsed_diff.ignored_files)} ignored file(s)")
+    if suppressed:
+        filter_parts.append(f"{suppressed} suppressed")
+    if bundle.baselined_count:
+        filter_parts.append(f"{bundle.baselined_count} baselined")
+    if bundle.redaction and bundle.redaction.count:
+        filter_parts.append(f"{bundle.redaction.count} secret(s) redacted before upload")
+    if filter_parts:
+        lines.append("Filtered: " + ", ".join(filter_parts))
 
     if bundle.parsed_diff.truncated:
         lines.append(_paint("Note: diff was truncated at max_diff_chars.", _ANSI_YELLOW, color))
+
+    if bundle.signals:
+        lines.append("")
+        lines.append(_paint("Structural signals:", _ANSI_BOLD, color))
+        for sig in bundle.signals:
+            tag = _paint(f"[{sig.severity.upper()}]", _ANSI_BOLD + _severity_color(sig.severity), color)
+            loc = _format_location(sig.file_path, sig.line)
+            lines.append(f"  {tag} {loc} ({sig.kind}) {sig.message}")
 
     lines.append("")
     lines.append(_paint("Static checks:", _ANSI_BOLD, color))
@@ -211,7 +233,8 @@ def _render_text(bundle: ReviewBundle, *, no_color: bool) -> str:
                     color,
                 )
                 loc = _format_location(comment.file_path, comment.line)
-                lines.append(f"  {tag} {loc} {comment.issue}")
+                conf_txt = f" ({int(comment.confidence * 100)}%)" if comment.confidence < 1.0 else ""
+                lines.append(f"  {tag} {loc}{conf_txt} {comment.issue}")
                 if comment.suggestion:
                     lines.append(f"    suggestion: {comment.suggestion}")
         else:
@@ -240,6 +263,8 @@ def _render_markdown(bundle: ReviewBundle) -> str:
     ]
     if bundle.record_id is not None:
         lines.append(f"- **History ID:** `#{bundle.record_id}`")
+    if bundle.baselined_count:
+        lines.append(f"- **Baselined Findings Skipped:** {bundle.baselined_count}")
 
     if bundle.metrics is not None and bundle.metrics.hotspots:
         lines.extend(["", "## Hotspots", ""])
@@ -247,6 +272,12 @@ def _render_markdown(bundle: ReviewBundle) -> str:
             lines.append(
                 f"- `{h.path}` ({h.language}, +{h.additions}/-{h.deletions}, branch delta {h.branch_delta:+d})"
             )
+
+    if bundle.signals:
+        lines.extend(["", "## Structural Signals", ""])
+        for sig in bundle.signals:
+            loc = _format_location(sig.file_path, sig.line)
+            lines.append(f"- **[{sig.severity.upper()}]** `{loc}` (`{sig.kind}`): {sig.message}")
 
     lines.extend(["", "## Static Checks", ""])
     if not bundle.heuristics.findings:
@@ -298,6 +329,17 @@ def _render_html(bundle: ReviewBundle) -> str:
         if static_rows
         else "<p class='muted'>No static risk patterns triggered.</p>"
     )
+
+    signals_section = ""
+    if bundle.signals:
+        sig_rows = "".join(
+            f"<li class='finding {esc(s.severity)}'>"
+            f"<span class='badge {esc(s.severity)}'>{esc(s.severity.upper())}</span> "
+            f"<code>{esc(_format_location(s.file_path, s.line))}</code> "
+            f"<span class='rule'>({esc(s.kind)})</span> {esc(s.message)}</li>"
+            for s in bundle.signals
+        )
+        signals_section = f"<section class='card'><h2>Structural Signals</h2><ul class='findings'>{sig_rows}</ul></section>"
 
     hotspot_section = ""
     if bundle.metrics is not None and bundle.metrics.hotspots:
@@ -438,6 +480,7 @@ def _render_html(bundle: ReviewBundle) -> str:
       <div><div class="meta-label">Diff Stats</div><div class="meta-val">{bundle.parsed_diff.file_count} files (+{bundle.parsed_diff.total_additions} / -{bundle.parsed_diff.total_deletions})</div></div>
     </section>
     {hotspot_section}
+    {signals_section}
     <section class="card">
       <h2>Static Checks</h2>
       {static_html}
@@ -543,9 +586,43 @@ def _render_sarif(bundle: ReviewBundle) -> str:
     return json.dumps(sarif, indent=2, ensure_ascii=False)
 
 
+def _gh_escape(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _render_github(bundle: ReviewBundle) -> str:
+    lines: list[str] = []
+    for f in bundle.heuristics.findings:
+        cmd = "error" if f.severity == "high" else ("warning" if f.severity == "medium" else "notice")
+        loc_parts = [f"file={f.file_path}"] if f.file_path and f.file_path != "(diff)" else []
+        if f.line is not None and f.line > 0 and loc_parts:
+            loc_parts.append(f"line={f.line}")
+        loc_parts.append(f"title={f.rule_id}")
+        props = ",".join(loc_parts)
+        msg = f"{f.message} Fix: {f.suggestion}" if f.suggestion else f.message
+        lines.append(f"::{cmd} {props}::{_gh_escape(msg)}")
+
+    if bundle.llm_review is not None:
+        for c in bundle.llm_review.comments:
+            cmd = "error" if c.severity == "high" else ("warning" if c.severity == "medium" else "notice")
+            loc_parts = [f"file={c.file_path}"] if c.file_path and c.file_path != "(diff)" else []
+            if c.line is not None and c.line > 0 and loc_parts:
+                loc_parts.append(f"line={c.line}")
+            loc_parts.append("title=patchlens-llm")
+            msg = f"{c.issue} Suggestion: {c.suggestion}" if c.suggestion else c.issue
+            lines.append(f"::{cmd} {','.join(loc_parts)}::{_gh_escape(msg)}")
+
+    lines.append(
+        f"::notice title=patchlens::Risk={bundle.risk_level} "
+        f"({bundle.parsed_diff.file_count} files, +{bundle.parsed_diff.total_additions}/-{bundle.parsed_diff.total_deletions}, "
+        f"{len(bundle.heuristics.findings)} static finding(s))"
+    )
+    return "\n".join(lines)
+
+
 def render_report(
     bundle: ReviewBundle,
-    fmt: Literal["text", "json", "markdown", "html", "sarif"] = "text",
+    fmt: Literal["text", "json", "markdown", "html", "sarif", "github"] = "text",
     *,
     no_color: bool = False,
 ) -> str:
@@ -559,6 +636,8 @@ def render_report(
         return _render_html(bundle)
     if fmt == "sarif":
         return _render_sarif(bundle)
+    if fmt == "github":
+        return _render_github(bundle)
     raise ValueError(f"unsupported report format: {fmt}")
 
 
@@ -687,5 +766,73 @@ def render_doctor_report(info: Mapping[str, str], *, no_color: bool = False) -> 
     color = _use_color(no_color)
     lines = [_paint("patchlens doctor", _ANSI_BOLD, color)]
     for key, val in info.items():
-        lines.append(f"  {key:<18} {val}")
+        lines.append(f"  {key:<20} {val}")
+    return "\n".join(lines)
+
+
+def render_providers_list(
+    presets: Sequence[ProviderPreset],
+    active_provider: str,
+    ollama_models: Sequence[str] = (),
+    *,
+    no_color: bool = False,
+) -> str:
+    color = _use_color(no_color)
+    lines = [_paint("Name        Auth      Default Model             Endpoint", _ANSI_BOLD, color)]
+    for p in presets:
+        mark = "*" if p.name == active_provider else " "
+        auth = "env key" if p.requires_key else "local"
+        lines.append(f"{mark}{p.name:<10} {auth:<8}  {p.default_model:<24}  {p.base_url}")
+    if ollama_models:
+        lines.append("")
+        lines.append("Detected local Ollama models: " + ", ".join(ollama_models))
+    return "\n".join(lines)
+
+
+def render_split_plan(groups: Sequence[CommitGroup], *, no_color: bool = False) -> str:
+    if not groups:
+        return "No changes to split."
+    color = _use_color(no_color)
+    lines = [_paint(f"Suggested commit groups ({len(groups)}):", _ANSI_BOLD, color)]
+    for idx, g in enumerate(groups, start=1):
+        lines.append("")
+        lines.append(
+            f"{idx}. {_paint(g.suggested_message, _ANSI_BOLD, color)}  "
+            f"(+{g.additions}/-{g.deletions}, {g.reason})"
+        )
+        for fpath in g.files:
+            lines.append(f"   - {fpath}")
+        quoted = " ".join(f'"{p}"' if " " in p else p for p in g.files)
+        lines.append(_paint(f"   git add {quoted} && git commit -m \"{g.suggested_message}\"", _ANSI_DIM, color))
+    return "\n".join(lines)
+
+
+def render_payload_preview(
+    diff_text: str,
+    redaction: RedactionResult | None,
+    *,
+    provider_name: str,
+    model: str,
+    est_tokens: int,
+    est_cost_usd: float,
+    guide_files: Sequence[str] = (),
+    omitted_files: Sequence[str] = (),
+    no_color: bool = False,
+) -> str:
+    color = _use_color(no_color)
+    lines = [
+        _paint("patchlens payload preview (dry-run, nothing sent)", _ANSI_BOLD, color),
+        f"Provider: {provider_name} | Model: {model}",
+        f"Estimated input tokens: ~{est_tokens} (est. cost: ${est_cost_usd:.5f})",
+        f"Project guides included: {', '.join(guide_files) if guide_files else 'none'}",
+    ]
+    if redaction is not None:
+        lines.append(
+            f"Redacted secrets: {redaction.count}"
+            + (f" ({redaction.categories})" if redaction.categories else "")
+        )
+    if omitted_files:
+        lines.append(f"Omitted due to max_diff_chars: {', '.join(omitted_files)}")
+    lines.append("")
+    lines.append(diff_text)
     return "\n".join(lines)
