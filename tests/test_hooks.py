@@ -5,7 +5,14 @@ import subprocess
 import tempfile
 import unittest
 
-from patchlens.hooks import install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook
+from patchlens.hooks import (
+    hook_status,
+    install_hook,
+    install_pre_commit_hook,
+    pre_commit_hook_status,
+    uninstall_hook,
+    uninstall_pre_commit_hook,
+)
 
 
 class TestHooks(unittest.TestCase):
@@ -55,3 +62,16 @@ class TestHooks(unittest.TestCase):
             after = hook_path.read_text(encoding="utf-8")
             self.assertIn("echo custom-check", after)
             self.assertNotIn("patchlens", after)
+
+    def test_pre_push_hook_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_repo(repo)
+            path = install_hook(repo, hook_type="pre-push", fail_on="medium")
+            self.assertTrue(path.is_file())
+            st = hook_status(repo, hook_type="pre-push")
+            self.assertTrue(st.installed)
+            self.assertEqual(st.fail_on, "medium")
+            self.assertIn("--range", path.read_text(encoding="utf-8"))
+            self.assertTrue(uninstall_hook(repo, hook_type="pre-push"))
+            self.assertFalse(path.exists())

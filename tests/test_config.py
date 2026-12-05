@@ -20,6 +20,8 @@ def clean_env(extra: dict[str, str] | None = None):
         "PATCHLENS_MODEL",
         "PATCHLENS_LANG",
         "PATCHLENS_DB",
+        "PATCHLENS_PROVIDER",
+        "PATCHLENS_PROFILE",
     )
     saved = {k: os.environ.get(k) for k in keys}
     try:
@@ -165,3 +167,23 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(data["base_url"], DEFAULT_BASE_URL)
             self.assertIn("custom_rules", data)
             self.assertNotIn("api_key", data)
+
+    def test_provider_profile_and_redaction_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with clean_env({"PATCHLENS_PROVIDER": "ollama", "PATCHLENS_PROFILE": "no-nits"}):
+                cfg = load_config(cwd=root)
+                self.assertEqual(cfg.provider, "ollama")
+                self.assertEqual(cfg.profile, "no-nits")
+                self.assertEqual(cfg.base_url, "http://127.0.0.1:11434/v1")
+                self.assertFalse(cfg.should_redact)
+
+            (root / ".patchlens.json").write_text(
+                json.dumps({"provider": "openai", "redact_patterns": [r"SECRET-\d+"], "min_confidence": 0.6}),
+                encoding="utf-8",
+            )
+            with clean_env({"OPENAI_API_KEY": "sk-test-openai"}):
+                cfg2 = load_config(cwd=root)
+                self.assertEqual(cfg2.api_key, "sk-test-openai")
+                self.assertTrue(cfg2.should_redact)
+                self.assertEqual(cfg2.min_confidence, 0.6)

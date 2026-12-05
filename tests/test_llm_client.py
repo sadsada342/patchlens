@@ -155,3 +155,58 @@ class TestLLMClientAndPrompting(unittest.TestCase):
         pr_text = offline_pr_description(parsed, metrics, heur, base_branch="main", commits=["abc1234 init"])
         self.assertIn("## Summary", pr_text)
         self.assertIn("dangerous-eval", pr_text)
+
+    def test_local_endpoint_allows_empty_key_and_filters_nits_confidence(self) -> None:
+        cfg = load_config()
+        cfg.base_url = "http://127.0.0.1:11434/v1"
+        cfg.model = "qwen2.5-coder:7b"
+        cfg.api_key = ""
+        client = LLMClient(cfg)
+
+        payload = {
+            "model": "qwen2.5-coder:7b",
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "summary": "Mixed findings.",
+                                "comments": [
+                                    {
+                                        "severity": "low",
+                                        "category": "nit",
+                                        "confidence": 0.9,
+                                        "file_path": "a.py",
+                                        "line": 1,
+                                        "issue": "Rename var",
+                                        "suggestion": "Use x",
+                                    },
+                                    {
+                                        "severity": "medium",
+                                        "category": "bug",
+                                        "confidence": 0.4,
+                                        "file_path": "a.py",
+                                        "line": 2,
+                                        "issue": "Low conf",
+                                        "suggestion": "Check",
+                                    },
+                                    {
+                                        "severity": "high",
+                                        "category": "security",
+                                        "confidence": 0.95,
+                                        "file_path": "a.py",
+                                        "line": 3,
+                                        "issue": "Real issue",
+                                        "suggestion": "Fix it",
+                                    },
+                                ],
+                            }
+                        )
+                    }
+                }
+            ],
+        }
+        with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(json.dumps(payload))):
+            res = client.review_diff("[L1] + x = 1", no_nits=True, min_confidence=0.7)
+        self.assertEqual(len(res.comments), 1)
+        self.assertEqual(res.comments[0].issue, "Real issue")
