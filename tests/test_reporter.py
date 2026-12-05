@@ -95,6 +95,10 @@ class TestReporter(unittest.TestCase):
             2,
         )
 
+        gh_out = render_report(bundle, fmt="github")
+        self.assertIn("::error file=app.py,line=2,title=dangerous-eval::", gh_out)
+        self.assertIn("::notice title=patchlens::Risk=HIGH", gh_out)
+
     def test_rules_and_history_stats_renderers(self) -> None:
         rules_txt = render_rules_list(
             BUILTIN_RULES,

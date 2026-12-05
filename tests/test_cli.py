@@ -40,6 +40,8 @@ def _clean_env(extra: dict[str, str] | None = None):
         "PATCHLENS_MODEL",
         "PATCHLENS_LANG",
         "PATCHLENS_DB",
+        "PATCHLENS_PROVIDER",
+        "PATCHLENS_PROFILE",
         "NO_COLOR",
     )
     saved = {k: os.environ.get(k) for k in keys}
@@ -171,10 +173,45 @@ class TestCLIEndToEnd(unittest.TestCase):
                 out_doc = io.StringIO()
                 with contextlib.redirect_stdout(out_doc):
                     self.assertEqual(cli.main(["doctor", "--no-color"]), 0)
-                self.assertIn("pre_commit_hook", out_doc.getvalue())
+                self.assertIn("git_hooks", out_doc.getvalue())
+                self.assertIn("redaction", out_doc.getvalue())
 
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli.main(["hook", "uninstall"]), 0)
+
+                # Bare patchlens overview, providers, completions, split, baseline, fix, release
+                out_over = io.StringIO()
+                with contextlib.redirect_stdout(out_over):
+                    self.assertEqual(cli.main([]), 0)
+                self.assertIn("Common commands:", out_over.getvalue())
+
+                out_prov = io.StringIO()
+                with contextlib.redirect_stdout(out_prov):
+                    self.assertEqual(cli.main(["providers", "--no-color"]), 0)
+                self.assertIn("ollama", out_prov.getvalue())
+
+                out_comp = io.StringIO()
+                with contextlib.redirect_stdout(out_comp):
+                    self.assertEqual(cli.main(["completions", "bash"]), 0)
+                self.assertIn("_patchlens_complete", out_comp.getvalue())
+
+                out_split = io.StringIO()
+                with contextlib.redirect_stdout(out_split):
+                    self.assertEqual(cli.main(["split", "--staged", "--no-color"]), 0)
+                self.assertIn("app.py", out_split.getvalue())
+
+                out_payload = io.StringIO()
+                with contextlib.redirect_stdout(out_payload):
+                    self.assertEqual(cli.main(["review", "--staged", "--show-payload", "--no-color"]), 0)
+                self.assertIn("Estimated input tokens:", out_payload.getvalue())
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["baseline", "create", "--staged"]), 0)
+                out_base_rev = io.StringIO()
+                with contextlib.redirect_stdout(out_base_rev):
+                    self.assertEqual(cli.main(["review", "--staged", "--offline", "--format", "json", "--no-save"]), 0)
+                self.assertEqual(json.loads(out_base_rev.getvalue())["stats"]["baselined"], 2)
+                (repo / ".patchlens-baseline.json").unlink()
 
                 # Commit offline preview and online --apply
                 out_commit_off = io.StringIO()
@@ -212,6 +249,11 @@ class TestCLIEndToEnd(unittest.TestCase):
 
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli.main(["history", "--prune", "1"]), 0)
+
+                out_rel = io.StringIO()
+                with contextlib.redirect_stdout(out_rel):
+                    self.assertEqual(cli.main(["release", "--offline", "--version", "v0.3.0"]), 0)
+                self.assertIn("## [v0.3.0]", out_rel.getvalue())
 
     def test_python_module_help(self) -> None:
         proc = subprocess.run(

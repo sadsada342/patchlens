@@ -85,6 +85,21 @@ class TestStorage(unittest.TestCase):
                 self.assertEqual(removed, 1)
                 remaining = store.list_reviews()
                 self.assertEqual([r.id for r in remaining], [id3])
+
+                nid = store.add_note(
+                    repo_path="/repo",
+                    diff_target="staged",
+                    file_path="app.py",
+                    line=12,
+                    body="Check null branch",
+                )
+                notes = store.list_notes(repo_path="/repo", diff_target="staged")
+                self.assertEqual(len(notes), 1)
+                self.assertEqual(notes[0]["body"], "Check null branch")
+                self.assertTrue(store.delete_note(nid))
+
+                store.set_file_reviewed(repo_path="/repo", diff_target="staged", file_path="app.py", reviewed=True)
+                self.assertEqual(store.get_reviewed_files(repo_path="/repo", diff_target="staged"), {"app.py"})
             finally:
                 if prev is None:
                     os.environ.pop("PATCHLENS_DB", None)
