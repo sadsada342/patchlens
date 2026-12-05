@@ -11,7 +11,18 @@ import sys
 from typing import Sequence
 
 from patchlens import __version__
-from patchlens.config import load_config, write_config_template
+from patchlens.ast_signals import analyze_structural_signals
+from patchlens.autofix import apply_fixes, plan_fixes, render_fix_diff
+from patchlens.baseline import (
+    filter_baselined,
+    load_baseline,
+    prune_baseline,
+    resolve_baseline_path,
+    save_baseline,
+)
+from patchlens.completions import generate_completion
+from patchlens.config import Config, apply_provider_override, load_config, write_config_template
+from patchlens.context_builder import build_enriched_prompt_diff, discover_project_guides
 from patchlens.git_parser import (
     GitError,
     ParsedDiff,
@@ -20,13 +31,25 @@ from patchlens.git_parser import (
     get_git_diff,
     get_git_version,
     get_repo_root,
+    get_staged_files,
     parse_unified_diff,
 )
-from patchlens.heuristics import BUILTIN_RULES, HeuristicReport, analyze_diff, get_rule_meta
-from patchlens.hooks import install_pre_commit_hook, pre_commit_hook_status, uninstall_pre_commit_hook
+from patchlens.heuristics import (
+    BUILTIN_RULES,
+    HeuristicReport,
+    analyze_diff,
+    calculate_risk_level,
+    get_rule_meta,
+)
+from patchlens.hooks import hook_status, install_hook, uninstall_hook
+from patchlens.interactive import run_setup_wizard, run_triage
 from patchlens.llm_client import LLMClient, LLMError, LLMReviewResult
 from patchlens.metrics import compute_metrics
-from patchlens.prompting import build_prompt_diff, offline_commit_message, offline_pr_description
+from patchlens.profiles import resolve_profile
+from patchlens.prompting import build_prompt_diff, estimate_tokens, offline_commit_message, offline_pr_description
+from patchlens.providers import estimate_cost_usd, is_local_url, list_providers, probe_ollama_models
+from patchlens.redactor import RedactionResult, redact_text
+from patchlens.release import collect_release_summary, render_offline_release_notes
 from patchlens.reporter import (
     ReviewBundle,
     compute_overall_risk,
@@ -34,17 +57,22 @@ from patchlens.reporter import (
     render_history_detail,
     render_history_list,
     render_history_stats,
+    render_payload_preview,
+    render_providers_list,
     render_report,
     render_rule_detail,
     render_rules_list,
+    render_split_plan,
 )
+from patchlens.splitter import suggest_commit_splits
 from patchlens.storage import HistoryStore
+from patchlens.watcher import watch_repo
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="patchlens",
-        description="Local-first git diff risk analyzer and Grok/OpenAI code review CLI.",
+        description="Local-first git diff risk analyzer and Grok/Ollama/OpenAI code review workbench.",
     )
     parser.add_argument("--version", action="version", version=f"patchlens {__version__}")
     parser.add_argument(
@@ -54,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable ANSI color sequences in terminal output.",
     )
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=False)
 
     review_p = subparsers.add_parser("review", help="Analyze a git diff locally and/or with an LLM.")
     target_group = review_p.add_mutually_exclusive_group()
@@ -64,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     review_p.add_argument(
         "--format",
         dest="fmt",
-        choices=("text", "json", "markdown", "html", "sarif"),
+        choices=("text", "json", "markdown", "html", "sarif", "github"),
         default="text",
         help="Output format (default: text).",
     )
@@ -78,9 +106,16 @@ def build_parser() -> argparse.ArgumentParser:
     review_p.add_argument(
         "--min-severity",
         choices=("low", "medium", "high"),
-        default="low",
-        help="Minimum static finding severity to display (default: low).",
+        default=None,
+        help="Minimum static finding severity to display.",
     )
+    review_p.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help="Drop LLM comments below confidence (0.0-1.0).",
+    )
+    review_p.add_argument("--no-nits", action="store_true", help="Suppress nit-level LLM comments and style noise.")
     review_p.add_argument(
         "--disable-rule",
         action="append",
@@ -88,21 +123,86 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RULE_ID",
         help="Disable a rule for this run (repeatable).",
     )
-    review_p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
+    review_p.add_argument("--provider", help="Provider preset (xai, openai, ollama, lmstudio, openrouter, deepseek, groq).")
+    review_p.add_argument("--profile", help="Review profile (balanced, no-nits, security, strict, quick).")
     review_p.add_argument("--model", help="Override configured model for this run.")
+    redact_group = review_p.add_mutually_exclusive_group()
+    redact_group.add_argument("--redact", action="store_true", help="Force secret redaction before sending to LLM.")
+    redact_group.add_argument("--no-redact", action="store_true", help="Disable automatic secret redaction.")
+    review_p.add_argument(
+        "--show-payload",
+        "--dry-run",
+        dest="show_payload",
+        action="store_true",
+        help="Preview the exact redacted prompt diff and estimated cost without calling the API.",
+    )
+    review_p.add_argument("--baseline", help="Path to baseline JSON (defaults to .patchlens-baseline.json if present).")
+    ctx_group = review_p.add_mutually_exclusive_group()
+    ctx_group.add_argument("--context", action="store_true", help="Include surrounding code context and project guide files.")
+    ctx_group.add_argument("--no-context", action="store_true", help="Send raw diff lines only without surrounding context.")
+    review_p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
     review_p.add_argument("--no-save", action="store_true", help="Do not persist this review in SQLite history.")
 
     commit_p = subparsers.add_parser("commit", help="Generate a Conventional Commits message from the diff.")
     commit_p.add_argument("--staged", action="store_true", help="Use staged diff (default checks staged then working tree).")
     commit_p.add_argument("--apply", action="store_true", help="Commit staged changes immediately with the generated message.")
     commit_p.add_argument("--offline", action="store_true", help="Generate a deterministic commit message without API calls.")
+    commit_p.add_argument("--provider", help="Override configured provider preset.")
     commit_p.add_argument("--model", help="Override configured model for this run.")
 
     pr_p = subparsers.add_parser("pr", help="Generate a GitHub pull request description in Markdown.")
     pr_p.add_argument("--base", default="main", help="Base branch to compare against HEAD (default: main).")
     pr_p.add_argument("--output", help="Write the PR description to a file.")
     pr_p.add_argument("--offline", action="store_true", help="Build a structured Markdown draft without API calls.")
+    pr_p.add_argument("--provider", help="Override configured provider preset.")
     pr_p.add_argument("--model", help="Override configured model for this run.")
+
+    rel_p = subparsers.add_parser("release", help="Generate changelog/release notes from git history.")
+    rel_p.add_argument("--from", dest="from_ref", help="Start tag or ref (defaults to latest tag).")
+    rel_p.add_argument("--to", dest="to_ref", default="HEAD", help="End ref (default: HEAD).")
+    rel_p.add_argument("--version", dest="version_label", default="Unreleased", help="Heading version label.")
+    rel_p.add_argument("--offline", action="store_true", help="Generate release notes locally without API calls.")
+    rel_p.add_argument("--output", help="Write release notes to a file.")
+    rel_p.add_argument("--provider", help="Override configured provider preset.")
+    rel_p.add_argument("--model", help="Override configured model.")
+
+    ui_p = subparsers.add_parser("ui", help="Start a local browser workbench for reviewing diffs.")
+    ui_target = ui_p.add_mutually_exclusive_group()
+    ui_target.add_argument("--staged", action="store_true", help="Inspect staged changes.")
+    ui_target.add_argument("--range", dest="rev_range", help="Inspect a git revision range.")
+    ui_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    ui_p.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    ui_p.add_argument("--profile", help="Review profile to apply.")
+    ui_p.add_argument("--no-open", action="store_true", help="Do not open a browser window automatically.")
+
+    triage_p = subparsers.add_parser("triage", help="Interactively ignore, baseline, or fix static findings.")
+    triage_target = triage_p.add_mutually_exclusive_group()
+    triage_target.add_argument("--staged", action="store_true", help="Inspect staged changes.")
+    triage_target.add_argument("--range", dest="rev_range", help="Inspect a git revision range.")
+    triage_p.add_argument("--profile", help="Review profile to apply.")
+
+    fix_p = subparsers.add_parser("fix", help="Preview or apply safe deterministic fixes for static findings.")
+    fix_p.add_argument("--staged", action="store_true", help="Scan staged diff instead of working tree.")
+    fix_p.add_argument("--apply", action="store_true", help="Write fixes to disk (default prints dry-run preview).")
+
+    watch_p = subparsers.add_parser("watch", help="Continuously watch repo changes and report diff risk.")
+    watch_p.add_argument("--staged", action="store_true", help="Watch staged diff.")
+    watch_p.add_argument("--interval", type=float, default=2.0, help="Poll interval in seconds (default: 2.0).")
+    watch_p.add_argument("--profile", help="Review profile to apply.")
+
+    split_p = subparsers.add_parser("split", help="Suggest clean Conventional Commit groupings for current changes.")
+    split_p.add_argument("--staged", action="store_true", help="Inspect staged changes.")
+    split_p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
+
+    base_p = subparsers.add_parser("baseline", help="Manage .patchlens-baseline.json for legacy findings.")
+    base_sub = base_p.add_subparsers(dest="baseline_action", required=True)
+    base_create = base_sub.add_parser("create", help="Record current findings into the baseline file.")
+    base_create.add_argument("--staged", action="store_true")
+    base_create.add_argument("--range", dest="rev_range")
+    base_sub.add_parser("status", help="Show count of entries in the baseline file.")
+    base_prune = base_sub.add_parser("prune", help="Remove stale baseline entries no longer in current diff.")
+    base_prune.add_argument("--staged", action="store_true")
+    base_prune.add_argument("--range", dest="rev_range")
 
     history_p = subparsers.add_parser("history", help="List, filter, or manage saved review history.")
     history_p.add_argument("--limit", type=int, default=20, help="Maximum number of entries to list (default: 20).")
@@ -119,19 +219,33 @@ def build_parser() -> argparse.ArgumentParser:
     rules_p.add_argument("--json", action="store_true", dest="as_json", help="Print rule metadata as JSON.")
     rules_p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
 
-    hook_p = subparsers.add_parser("hook", help="Manage the local git pre-commit hook.")
+    prov_p = subparsers.add_parser("providers", help="List supported LLM providers and endpoints.")
+    prov_p.add_argument("--probe-ollama", action="store_true", help="Query local Ollama server for installed models.")
+    prov_p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
+
+    hook_p = subparsers.add_parser("hook", help="Manage local git pre-commit / pre-push hooks.")
     hook_sub = hook_p.add_subparsers(dest="hook_action", required=True)
-    hook_install = hook_sub.add_parser("install", help="Install patchlens into .git/hooks/pre-commit.")
+    hook_install = hook_sub.add_parser("install", help="Install patchlens into a git hook.")
+    hook_install.add_argument("--type", dest="hook_type", choices=("pre-commit", "pre-push"), default="pre-commit")
     hook_install.add_argument("--fail-on", choices=("medium", "high"), default="high")
     hook_install.add_argument("--force", action="store_true", help="Replace an existing patchlens hook block.")
-    hook_sub.add_parser("uninstall", help="Remove patchlens from .git/hooks/pre-commit.")
-    hook_sub.add_parser("status", help="Show pre-commit hook installation status.")
+    hook_uninstall = hook_sub.add_parser("uninstall", help="Remove patchlens from a git hook.")
+    hook_uninstall.add_argument("--type", dest="hook_type", choices=("pre-commit", "pre-push"), default="pre-commit")
+    hook_status_p = hook_sub.add_parser("status", help="Show git hook installation status.")
+    hook_status_p.add_argument("--type", dest="hook_type", choices=("pre-commit", "pre-push"), default="pre-commit")
 
-    doctor_p = subparsers.add_parser("doctor", help="Check local git, config, API key, and DB status.")
+    doctor_p = subparsers.add_parser("doctor", help="Check local git, config, provider, and DB status.")
     doctor_p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
+
+    subparsers.add_parser("setup", help="Interactive 4-step configuration wizard.")
 
     init_p = subparsers.add_parser("init", help="Create a starter .patchlens.json config file.")
     init_p.add_argument("--force", action="store_true", help="Overwrite an existing .patchlens.json.")
+    init_p.add_argument("--provider", default="xai", help="Provider preset for generated config (default: xai).")
+    init_p.add_argument("--profile", default="balanced", help="Default review profile (default: balanced).")
+
+    comp_p = subparsers.add_parser("completions", help="Print shell autocompletion script.")
+    comp_p.add_argument("shell", choices=("bash", "zsh", "powershell"))
 
     return parser
 
@@ -161,16 +275,64 @@ def _mask_secret(value: str) -> str:
     return f"{value[:4]}...{value[-4:]}"
 
 
+def _prepare_config(cwd: Path, provider: str | None = None, model: str | None = None) -> Config:
+    config = load_config(cwd=cwd)
+    if provider:
+        apply_provider_override(config, provider, model_explicit=bool(model))
+    if model:
+        config.model = model
+    return config
+
+
+def _cmd_overview(cwd: Path) -> int:
+    config = load_config(cwd=cwd)
+    print(f"patchlens {__version__} | provider={config.provider} ({config.model}) | profile={config.profile}")
+    try:
+        repo_root = get_repo_root(cwd)
+        branch = get_current_branch(repo_root)
+        staged_files = get_staged_files(repo_root)
+        unstaged = parse_unified_diff(get_git_diff(repo_root, staged=False), ignore_patterns=config.ignore_patterns)
+        st = hook_status(repo_root, hook_type="pre-commit")
+        hook_msg = f"pre-commit={st.fail_on}" if st.installed else "pre-commit=off"
+        print(
+            f"Repo: {repo_root.name} ({branch}) | staged={len(staged_files)} file(s), "
+            f"unstaged={unstaged.file_count} file(s) | {hook_msg}"
+        )
+    except GitError:
+        print("Directory is not a git repository.")
+
+    print("")
+    print("Common commands:")
+    print("  patchlens review --offline --staged       Check staged changes locally")
+    print("  patchlens review --show-payload           Preview redacted LLM prompt & cost")
+    print("  patchlens ui                              Open local browser review workbench")
+    print("  patchlens triage                          Interactively ignore/baseline/fix findings")
+    print("  patchlens setup                           Configure provider, profile, and hooks")
+    print("  patchlens --help                          Show all commands and flags")
+    return 0
+
+
 def _cmd_review(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
-    if args.model:
-        config.model = args.model
+    config = _prepare_config(cwd, provider=args.provider, model=args.model)
+    profile = resolve_profile(args.profile or config.profile, config.custom_profiles)
 
-    if not args.offline and not config.api_key:
+    eff_min_sev = args.min_severity or profile.min_severity
+    eff_min_conf = args.min_confidence if args.min_confidence is not None else max(config.min_confidence, profile.min_confidence)
+    eff_no_nits = bool(args.no_nits or config.no_nits or profile.no_nits)
+    eff_fail_on = args.fail_on if args.fail_on is not None else profile.fail_on
+
+    if args.redact:
+        do_redact = True
+    elif args.no_redact:
+        do_redact = False
+    else:
+        do_redact = config.should_redact
+
+    if not args.offline and not args.show_payload and not config.api_key and not is_local_url(config.base_url):
         print(
             "error: No API key found. Set XAI_API_KEY (or GROK_API_KEY / OPENAI_API_KEY), "
-            "or pass --offline to run static checks only.",
+            "switch to --provider ollama, or pass --offline to run static checks only.",
             file=sys.stderr,
         )
         return 1
@@ -226,22 +388,85 @@ def _cmd_review(args: argparse.Namespace) -> int:
         return 0
 
     metrics = compute_metrics(parsed)
+    disabled_combined = list(profile.disabled_rules) + list(args.disable_rule)
     heuristics: HeuristicReport = analyze_diff(
         parsed,
         config=config,
-        disabled_rules=args.disable_rule,
-        min_severity=args.min_severity,
+        disabled_rules=disabled_combined,
+        severity_overrides=profile.severity_overrides,
+        min_severity=eff_min_sev,  # type: ignore[arg-type]
     )
 
+    baseline_path = resolve_baseline_path(repo_root, args.baseline or config.baseline_file)
+    baselined_count = 0
+    if baseline_path.is_file():
+        baseline_entries = load_baseline(baseline_path)
+        filtered_findings, baselined_count = filter_baselined(heuristics.findings, baseline_entries)
+        heuristics.findings = filtered_findings
+        heuristics.risk_level = calculate_risk_level(filtered_findings)
+
+    signals = analyze_structural_signals(
+        parsed,
+        repo_root=repo_root,
+        staged=args.staged,
+    )
+
+    use_context = False if args.no_context else True
+    ctx_lines = profile.context_lines if args.context else (0 if args.no_context else config.context_lines)
+    guide_text = ""
+    guide_files: list[str] = []
+    if use_context and config.include_repo_guides:
+        guide_text, guide_files = discover_project_guides(repo_root, config.guide_files)
+
+    redaction_res: RedactionResult | None = None
     llm_review: LLMReviewResult | None = None
-    if not args.offline and parsed.file_count > 0:
-        prompt_diff, _, _ = build_prompt_diff(
+
+    if args.show_payload or (not args.offline and parsed.file_count > 0):
+        prompt_diff, _, omitted = build_enriched_prompt_diff(
             parsed,
             heuristics.findings,
+            repo_root=repo_root if use_context else None,
             max_chars=config.max_diff_chars,
+            context_lines=ctx_lines,
+            signals=signals,
         )
+        if do_redact:
+            redaction_res = redact_text(
+                prompt_diff,
+                custom_patterns=config.redact_patterns,
+                redact_emails=config.redact_emails,
+            )
+            send_diff = redaction_res.text
+        else:
+            send_diff = prompt_diff
+
+        if args.show_payload:
+            est_tok = estimate_tokens(send_diff + guide_text)
+            est_cost = estimate_cost_usd(config.provider, est_tok)
+            print(
+                render_payload_preview(
+                    send_diff,
+                    redaction_res,
+                    provider_name=config.provider,
+                    model=config.model,
+                    est_tokens=est_tok,
+                    est_cost_usd=est_cost,
+                    guide_files=guide_files,
+                    omitted_files=omitted,
+                    no_color=no_color,
+                )
+            )
+            return 0
+
         client = LLMClient(config)
-        llm_review = client.review_diff(prompt_diff, heuristics.findings, lang=config.lang)
+        llm_review = client.review_diff(
+            send_diff,
+            heuristics.findings,
+            lang=config.lang,
+            project_context=guide_text,
+            no_nits=eff_no_nits,
+            min_confidence=eff_min_conf,
+        )
 
     overall_risk = compute_overall_risk(heuristics, llm_review)
     created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -254,7 +479,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
         summary_text = (
             llm_review.summary
             if llm_review is not None
-            else f"Offline static scan: {heuristics.stats.get('total_findings', 0)} finding(s)"
+            else f"Offline static scan: {len(heuristics.findings)} finding(s)"
         )
         record_id = store.save_review(
             created_at=created_at,
@@ -285,6 +510,9 @@ def _cmd_review(args: argparse.Namespace) -> int:
         risk_level=overall_risk,
         record_id=record_id,
         metrics=metrics,
+        signals=signals,
+        baselined_count=baselined_count,
+        redaction=redaction_res,
     )
 
     rendered = render_report(bundle, fmt=args.fmt, no_color=no_color)
@@ -294,14 +522,12 @@ def _cmd_review(args: argparse.Namespace) -> int:
     else:
         print(rendered)
 
-    return 2 if _should_fail(overall_risk, args.fail_on) else 0
+    return 2 if _should_fail(overall_risk, eff_fail_on) else 0
 
 
 def _cmd_commit(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
-    if args.model:
-        config.model = args.model
+    config = _prepare_config(cwd, provider=args.provider, model=args.model)
 
     repo_root = get_repo_root(cwd)
     staged_diff = get_git_diff(repo_root, staged=True)
@@ -332,6 +558,12 @@ def _cmd_commit(args: argparse.Namespace) -> int:
         prompt_diff, _, _ = build_prompt_diff(parsed, max_chars=config.max_diff_chars)
         if not prompt_diff:
             prompt_diff = raw_diff[: config.max_diff_chars]
+        if config.should_redact:
+            prompt_diff = redact_text(
+                prompt_diff,
+                custom_patterns=config.redact_patterns,
+                redact_emails=config.redact_emails,
+            ).text
         client = LLMClient(config)
         message = client.generate_commit_message(prompt_diff, lang=config.lang)
 
@@ -359,9 +591,7 @@ def _cmd_commit(args: argparse.Namespace) -> int:
 
 def _cmd_pr(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
-    config = load_config(cwd=cwd)
-    if args.model:
-        config.model = args.model
+    config = _prepare_config(cwd, provider=args.provider, model=args.model)
 
     repo_root = get_repo_root(cwd)
     rev_range = f"{args.base}...HEAD"
@@ -396,6 +626,12 @@ def _cmd_pr(args: argparse.Namespace) -> int:
         prompt_diff, _, _ = build_prompt_diff(parsed, max_chars=config.max_diff_chars)
         if not prompt_diff:
             prompt_diff = raw_diff[: config.max_diff_chars]
+        if config.should_redact:
+            prompt_diff = redact_text(
+                prompt_diff,
+                custom_patterns=config.redact_patterns,
+                redact_emails=config.redact_emails,
+            ).text
         client = LLMClient(config)
         description = client.generate_pr_description(
             prompt_diff,
@@ -410,6 +646,145 @@ def _cmd_pr(args: argparse.Namespace) -> int:
     else:
         print(description)
     return 0
+
+
+def _cmd_release(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    config = _prepare_config(cwd, provider=args.provider, model=args.model)
+    repo_root = get_repo_root(cwd)
+
+    summary = collect_release_summary(repo_root, from_ref=args.from_ref, to_ref=args.to_ref)
+    notes = render_offline_release_notes(summary, version_label=args.version_label)
+
+    if not args.offline:
+        client = LLMClient(config)
+        notes = client.generate_release_notes(notes, version_label=args.version_label, lang=config.lang)
+
+    if args.output:
+        _write_text_output(args.output, notes)
+        print(f"Release notes written to {args.output}", file=sys.stderr)
+    else:
+        print(notes)
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from patchlens.webui import serve_ui
+
+    cwd = Path.cwd()
+    config = load_config(cwd=cwd)
+    repo_root = get_repo_root(cwd)
+    return serve_ui(
+        repo_root,
+        config,
+        host=args.host,
+        port=args.port,
+        staged=args.staged,
+        rev_range=args.rev_range,
+        profile_name=args.profile,
+        open_browser=not args.no_open,
+    )
+
+
+def _cmd_triage(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    config = load_config(cwd=cwd)
+    profile = resolve_profile(args.profile or config.profile, config.custom_profiles)
+    repo_root = get_repo_root(cwd)
+    raw_diff = get_git_diff(repo_root, staged=args.staged, rev_range=args.rev_range)
+    if not raw_diff.strip():
+        print("No changes found to triage.")
+        return 0
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
+    heuristics = analyze_diff(
+        parsed,
+        config=config,
+        disabled_rules=profile.disabled_rules,
+        severity_overrides=profile.severity_overrides,
+        min_severity=profile.min_severity,  # type: ignore[arg-type]
+    )
+    run_triage(repo_root, parsed, heuristics, config)
+    return 0
+
+
+def _cmd_fix(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    config = load_config(cwd=cwd)
+    repo_root = get_repo_root(cwd)
+    raw_diff = get_git_diff(repo_root, staged=args.staged)
+    if not raw_diff.strip():
+        print("No changes found.")
+        return 0
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
+    heuristics = analyze_diff(parsed, config=config)
+    patches = plan_fixes(parsed, heuristics.findings, repo_root)
+    if not patches:
+        print("No safe auto-fixes available.")
+        return 0
+    print(render_fix_diff(patches))
+    if args.apply:
+        applied = apply_fixes(patches, repo_root)
+        print(f"\nApplied {applied} fix(es).")
+    else:
+        print("\nDry run only. Re-run with --apply to write changes.")
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    config = load_config(cwd=cwd)
+    profile = resolve_profile(args.profile or config.profile, config.custom_profiles)
+    repo_root = get_repo_root(cwd)
+    return watch_repo(
+        repo_root,
+        config,
+        interval=args.interval,
+        staged=args.staged,
+        min_severity=profile.min_severity,
+    )
+
+
+def _cmd_split(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    config = load_config(cwd=cwd)
+    repo_root = get_repo_root(cwd)
+    raw_diff = get_git_diff(repo_root, staged=args.staged)
+    if not raw_diff.strip():
+        print("No changes to split.")
+        return 0
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
+    groups = suggest_commit_splits(parsed)
+    no_color = bool(args.global_no_color or args.no_color)
+    print(render_split_plan(groups, no_color=no_color))
+    return 0
+
+
+def _cmd_baseline(args: argparse.Namespace) -> int:
+    cwd = Path.cwd()
+    config = load_config(cwd=cwd)
+    repo_root = get_repo_root(cwd)
+    bpath = resolve_baseline_path(repo_root, config.baseline_file)
+
+    if args.baseline_action == "status":
+        entries = load_baseline(bpath)
+        print(f"{bpath}: {len(entries)} baselined finding(s)")
+        return 0
+
+    raw_diff = get_git_diff(repo_root, staged=args.staged, rev_range=args.rev_range)
+    parsed = parse_unified_diff(raw_diff, ignore_patterns=config.ignore_patterns, max_chars=config.max_diff_chars)
+    heuristics = analyze_diff(parsed, config=config)
+
+    if args.baseline_action == "create":
+        save_baseline(bpath, heuristics.findings, merge=False)
+        print(f"Saved {len(heuristics.findings)} finding(s) to {bpath}")
+        return 0
+
+    if args.baseline_action == "prune":
+        removed = prune_baseline(bpath, heuristics.findings)
+        print(f"Pruned {removed} stale baseline entry(ies) from {bpath}")
+        return 0
+
+    return 1
 
 
 def _cmd_history(args: argparse.Namespace) -> int:
@@ -487,25 +862,34 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_providers(args: argparse.Namespace) -> int:
+    config = load_config(cwd=Path.cwd())
+    no_color = bool(args.global_no_color or args.no_color)
+    ollama_models = probe_ollama_models() if args.probe_ollama else []
+    print(render_providers_list(list_providers(), config.provider, ollama_models, no_color=no_color))
+    return 0
+
+
 def _cmd_hook(args: argparse.Namespace) -> int:
     cwd = Path.cwd()
+    htype = args.hook_type
     if args.hook_action == "install":
-        path = install_pre_commit_hook(cwd, fail_on=args.fail_on, force=args.force)
-        print(f"Installed pre-commit hook at {path} (--fail-on {args.fail_on})")
+        path = install_hook(cwd, hook_type=htype, fail_on=args.fail_on, force=args.force)
+        print(f"Installed {htype} hook at {path} (--fail-on {args.fail_on})")
         return 0
     if args.hook_action == "uninstall":
-        removed = uninstall_pre_commit_hook(cwd)
-        print("Removed patchlens pre-commit hook." if removed else "No patchlens pre-commit hook found.")
+        removed = uninstall_hook(cwd, hook_type=htype)
+        print(f"Removed patchlens {htype} hook." if removed else f"No patchlens {htype} hook found.")
         return 0
     if args.hook_action == "status":
-        status = pre_commit_hook_status(cwd)
-        if status.installed:
-            detail = f"installed (fail-on={status.fail_on})" if status.fail_on else "installed"
-        elif status.exists:
-            detail = "not installed (existing custom pre-commit hook present)"
+        st = hook_status(cwd, hook_type=htype)
+        if st.installed:
+            detail = f"installed (fail-on={st.fail_on})" if st.fail_on else "installed"
+        elif st.exists:
+            detail = f"not installed (existing custom {htype} hook present)"
         else:
             detail = "not installed"
-        print(f"{status.hook_path}: {detail}")
+        print(f"{st.hook_path}: {detail}")
         return 0
     return 1
 
@@ -521,18 +905,24 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         git_ver = f"unavailable ({exc})"
 
     try:
-        repo_root = str(get_repo_root(cwd))
+        repo_root = get_repo_root(cwd)
+        repo_root_str = str(repo_root)
         branch = get_current_branch(cwd)
-        hook_st = pre_commit_hook_status(cwd)
-        hook_text = (
-            f"installed (fail-on={hook_st.fail_on})"
-            if hook_st.installed
-            else "not installed"
-        )
+        pc = hook_status(cwd, hook_type="pre-commit")
+        pp = hook_status(cwd, hook_type="pre-push")
+        pc_text = f"installed ({pc.fail_on})" if pc.installed else "off"
+        pp_text = f"installed ({pp.fail_on})" if pp.installed else "off"
+        hooks_text = f"pre-commit: {pc_text}, pre-push: {pp_text}"
+        bpath = resolve_baseline_path(repo_root, config.baseline_file)
+        baseline_text = f"{bpath.name} ({len(load_baseline(bpath))} entries)" if bpath.is_file() else "(none)"
+        _, guides = discover_project_guides(repo_root, config.guide_files)
+        guides_text = ", ".join(guides) if guides else "(none)"
     except GitError:
-        repo_root = "(not inside a git repository)"
+        repo_root_str = "(not inside a git repository)"
         branch = "-"
-        hook_text = "-"
+        hooks_text = "-"
+        baseline_text = "-"
+        guides_text = "-"
 
     store = HistoryStore(config.db_path)
     stats = store.get_stats()
@@ -545,23 +935,42 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "patchlens": __version__,
         "python": platform.python_version(),
         "git": git_ver,
-        "repo_root": repo_root,
+        "repo_root": repo_root_str,
         "branch": branch,
         "config_file": config.config_file or "(none, using defaults)",
         "ignore_file": config.ignore_file or "(none)",
-        "base_url": config.base_url,
+        "guide_files": guides_text,
+        "baseline": baseline_text,
+        "provider": f"{config.provider} ({config.base_url})",
+        "profile": config.profile,
         "model": config.model,
+        "redaction": "enabled" if config.should_redact else "disabled",
         "api_key": key_text,
         "history_db": f"{store.db_path} ({stats.total_reviews} review(s))",
-        "pre_commit_hook": hook_text,
+        "git_hooks": hooks_text,
     }
     print(render_doctor_report(info, no_color=no_color))
     return 0
 
 
+def _cmd_setup(_args: argparse.Namespace) -> int:
+    run_setup_wizard(Path.cwd())
+    return 0
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
-    dest = write_config_template(Path.cwd(), force=args.force)
+    dest = write_config_template(
+        Path.cwd(),
+        force=args.force,
+        provider=args.provider,
+        profile=args.profile,
+    )
     print(f"Created {dest}")
+    return 0
+
+
+def _cmd_completions(args: argparse.Namespace) -> int:
+    print(generate_completion(args.shell))
     return 0
 
 
@@ -570,22 +979,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.command is None:
+            return _cmd_overview(Path.cwd())
         if args.command == "review":
             return _cmd_review(args)
         if args.command == "commit":
             return _cmd_commit(args)
         if args.command == "pr":
             return _cmd_pr(args)
+        if args.command == "release":
+            return _cmd_release(args)
+        if args.command == "ui":
+            return _cmd_ui(args)
+        if args.command == "triage":
+            return _cmd_triage(args)
+        if args.command == "fix":
+            return _cmd_fix(args)
+        if args.command == "watch":
+            return _cmd_watch(args)
+        if args.command == "split":
+            return _cmd_split(args)
+        if args.command == "baseline":
+            return _cmd_baseline(args)
         if args.command == "history":
             return _cmd_history(args)
         if args.command == "rules":
             return _cmd_rules(args)
+        if args.command == "providers":
+            return _cmd_providers(args)
         if args.command == "hook":
             return _cmd_hook(args)
         if args.command == "doctor":
             return _cmd_doctor(args)
+        if args.command == "setup":
+            return _cmd_setup(args)
         if args.command == "init":
             return _cmd_init(args)
+        if args.command == "completions":
+            return _cmd_completions(args)
         parser.print_help()
         return 1
     except (GitError, LLMError, ValueError, FileExistsError) as exc:
