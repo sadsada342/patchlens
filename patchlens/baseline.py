@@ -6,15 +6,24 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from patchlens.config import resolve_repo_path
 from patchlens.heuristics import Finding
+from patchlens.redactor import redact_snippet
 
 BASELINE_FILENAME = ".patchlens-baseline.json"
 
 
-def resolve_baseline_path(repo_root: Path, explicit: str | Path | None = None) -> Path:
+def resolve_baseline_path(
+    repo_root: Path,
+    explicit: str | Path | None = None,
+    *,
+    allow_external: bool = False,
+) -> Path:
     if explicit is not None and str(explicit).strip():
-        p = Path(explicit)
-        return p if p.is_absolute() else (repo_root / p)
+        if allow_external:
+            p = Path(explicit)
+            return p if p.is_absolute() else (repo_root / p)
+        return resolve_repo_path(repo_root, explicit)
     return repo_root / BASELINE_FILENAME
 
 
@@ -47,7 +56,7 @@ def save_baseline(path: Path, findings: Sequence[Finding], *, merge: bool = Fals
         entries[fp] = {
             "rule_id": finding.rule_id,
             "file_path": finding.file_path,
-            "snippet": finding.snippet[:120],
+            "snippet": redact_snippet(finding.snippet)[:120],
             "added_at": entries.get(fp, {}).get("added_at", now),
         }
 

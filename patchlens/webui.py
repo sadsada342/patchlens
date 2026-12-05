@@ -2,23 +2,29 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timezone
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from patchlens import __version__
 from patchlens.ast_signals import analyze_structural_signals
+from patchlens.baseline import filter_baselined, load_baseline, resolve_baseline_path
 from patchlens.config import Config
 from patchlens.git_parser import get_current_branch, get_git_diff, parse_unified_diff
-from patchlens.heuristics import analyze_diff
+from patchlens.heuristics import analyze_diff, calculate_risk_level
 from patchlens.metrics import compute_metrics
 from patchlens.profiles import resolve_profile
 from patchlens.reporter import ReviewBundle, compute_overall_risk, render_report
 from patchlens.storage import HistoryStore
+
+MAX_BODY_BYTES = 1_048_576
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _INDEX_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -143,9 +149,11 @@ _INDEX_HTML = """<!DOCTYPE html>
     background: rgba(210, 153, 34, 0.14);
     border-left: 3px solid var(--medium);
     padding: 6px 10px;
+    margin-bottom: 6px;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   .inline-finding.high { border-left-color: var(--high); background: rgba(248, 81, 73, 0.14); }
+  .inline-finding.low { border-left-color: var(--low); background: rgba(63, 185, 80, 0.10); }
   .note-form { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
   .note-form input {
     background: var(--bg);
@@ -182,6 +190,7 @@ _INDEX_HTML = """<!DOCTYPE html>
       <div id="signalsList" class="muted"></div>
     </aside>
     <main class="main">
+      <div id="diffWideView"></div>
       <div id="fileView"></div>
       <section class="card">
         <strong>Local review notes</strong>
@@ -195,7 +204,12 @@ _INDEX_HTML = """<!DOCTYPE html>
     </main>
   </div>
 <script>
+const SESSION_TOKEN = __PATCHLENS_TOKEN__;
 const state = { data: null, selectedPath: null, sevFilter: "all" };
+
+function authHeaders(extra) {
+  return Object.assign({ "X-Patchlens-Token": SESSION_TOKEN }, extra || {});
+}
 
 function sevRank(s) { return s === "high" ? 3 : (s === "medium" ? 2 : 1); }
 
@@ -206,7 +220,7 @@ function matchesFilter(s) {
 }
 
 async function fetchReview() {
-  const res = await fetch("/api/review");
+  const res = await fetch("/api/review", { headers: authHeaders() });
   state.data = await res.json();
   if (!state.selectedPath && state.data.files.length > 0) {
     state.selectedPath = state.data.files[0].path;
@@ -215,7 +229,7 @@ async function fetchReview() {
 }
 
 async function rescan() {
-  const res = await fetch("/api/rescan", { method: "POST" });
+  const res = await fetch("/api/rescan", { method: "POST", headers: authHeaders() });
   state.data = await res.json();
   if (state.selectedPath && !state.data.files.some(f => f.path === state.selectedPath)) {
     state.selectedPath = state.data.files.length ? state.data.files[0].path : null;
@@ -226,19 +240,22 @@ async function rescan() {
 async function toggleReviewed(path, reviewed) {
   await fetch("/api/file-status", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ file_path: path, reviewed })
   });
   await fetchReview();
 }
 
 async function deleteNote(id) {
-  await fetch("/api/notes/" + id, { method: "DELETE" });
+  await fetch("/api/notes/" + id, { method: "DELETE", headers: authHeaders() });
   await fetchReview();
 }
 
 function downloadFormat(fmt) {
-  window.open("/api/export?format=" + encodeURIComponent(fmt), "_blank");
+  window.open(
+    "/api/export?format=" + encodeURIComponent(fmt) + "&token=" + encodeURIComponent(SESSION_TOKEN),
+    "_blank"
+  );
 }
 
 function el(tag, attrs, text) {
@@ -251,6 +268,14 @@ function el(tag, attrs, text) {
   }
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function formatFindingBanner(x) {
+  return el(
+    "div",
+    { className: "inline-finding " + x.severity },
+    `[${x.severity.toUpperCase()}] (${x.rule_id}) ${x.message}` + (x.suggestion ? ` | Fix: ${x.suggestion}` : "")
+  );
 }
 
 function render() {
@@ -293,6 +318,18 @@ function render() {
     });
   }
 
+  const diffWideView = document.getElementById("diffWideView");
+  diffWideView.innerHTML = "";
+  const globalFindings = d.findings.filter(
+    x => (x.file_path === "(diff)" || !x.file_path) && matchesFilter(x.severity)
+  );
+  if (globalFindings.length) {
+    const gCard = el("section", { className: "card" });
+    gCard.appendChild(el("div", { style: "font-weight:600;margin-bottom:8px;" }, "Diff-wide findings"));
+    globalFindings.forEach(x => gCard.appendChild(formatFindingBanner(x)));
+    diffWideView.appendChild(gCard);
+  }
+
   const fileView = document.getElementById("fileView");
   fileView.innerHTML = "";
   const file = d.files.find(f => f.path === state.selectedPath);
@@ -302,6 +339,8 @@ function render() {
     const findingsForFile = d.findings.filter(x => x.file_path === file.path && matchesFilter(x.severity));
     const card = el("section", { className: "card" });
     card.appendChild(el("div", { style: "font-weight:600;margin-bottom:8px;" }, `${file.path} (${file.status}, ${file.language})`));
+
+    findingsForFile.filter(x => !x.line).forEach(x => card.appendChild(formatFindingBanner(x)));
 
     if (file.is_binary) {
       card.appendChild(el("div", { className: "muted" }, "[binary file]"));
@@ -375,7 +414,7 @@ document.getElementById("noteForm").addEventListener("submit", async (e) => {
   if (!body) return;
   await fetch("/api/notes", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
       file_path: state.selectedPath,
       line: lineRaw ? parseInt(lineRaw, 10) : null,
@@ -394,6 +433,10 @@ fetchReview();
 """
 
 
+class _PayloadTooLarge(ValueError):
+    pass
+
+
 class _WorkbenchState:
     def __init__(
         self,
@@ -403,23 +446,22 @@ class _WorkbenchState:
         staged: bool = False,
         rev_range: str | None = None,
         profile_name: str | None = None,
+        bind_host: str = "127.0.0.1",
     ) -> None:
         self.repo_root = repo_root
         self.config = config
         self.staged = staged
         self.rev_range = rev_range
         self.profile_name = profile_name or config.profile
+        self.bind_host = bind_host
         self.store = HistoryStore(config.db_path)
         self.diff_target = "staged" if staged else (rev_range or "working-tree")
+        self.session_token = secrets.token_urlsafe(24)
 
     def compute_bundle(self) -> tuple[ReviewBundle, dict[str, Any]]:
         branch = get_current_branch(self.repo_root)
         raw_diff = get_git_diff(self.repo_root, staged=self.staged, rev_range=self.rev_range)
-        parsed = parse_unified_diff(
-            raw_diff,
-            ignore_patterns=self.config.ignore_patterns,
-            max_chars=self.config.max_diff_chars,
-        )
+        parsed = parse_unified_diff(raw_diff, ignore_patterns=self.config.ignore_patterns)
         metrics = compute_metrics(parsed)
         prof = resolve_profile(self.profile_name, self.config.custom_profiles)
         heuristics = analyze_diff(
@@ -429,10 +471,22 @@ class _WorkbenchState:
             severity_overrides=prof.severity_overrides,
             min_severity=prof.min_severity,  # type: ignore[arg-type]
         )
+
+        try:
+            bpath = resolve_baseline_path(self.repo_root, self.config.baseline_file)
+            if bpath.is_file():
+                entries = load_baseline(bpath)
+                filtered, _ = filter_baselined(heuristics.findings, entries)
+                heuristics.findings = filtered
+                heuristics.risk_level = calculate_risk_level(filtered)
+        except ValueError:
+            pass
+
         signals = analyze_structural_signals(
             parsed,
             repo_root=self.repo_root,
             staged=self.staged,
+            rev_range=self.rev_range,
         )
         risk = compute_overall_risk(heuristics, None)
         bundle = ReviewBundle(
@@ -487,24 +541,86 @@ def _make_handler(state: _WorkbenchState) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:
             return
 
+        def _allowed_hosts(self) -> set[str]:
+            port = int(self.server.server_address[1])
+            norm_bind = state.bind_host.strip().lower()
+            hosts = {"127.0.0.1", "localhost", "[::1]", "::1"} if norm_bind in _LOOPBACK_HOSTS else {norm_bind}
+            allowed = {f"{h}:{port}" for h in hosts}
+            if port == 80:
+                allowed.update(hosts)
+            return allowed
+
+        def _check_host_and_origin(self) -> bool:
+            allowed = self._allowed_hosts()
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not host_hdr or host_hdr not in allowed:
+                self._send_json({"error": "forbidden host"}, status=HTTPStatus.FORBIDDEN)
+                return False
+
+            origin_hdr = (self.headers.get("Origin") or "").strip()
+            if origin_hdr:
+                parsed_origin = urlparse(origin_hdr)
+                if parsed_origin.scheme != "http" or parsed_origin.netloc.lower() not in allowed:
+                    self._send_json({"error": "forbidden origin"}, status=HTTPStatus.FORBIDDEN)
+                    return False
+            return True
+
+        def _check_token(self, *, allow_query: bool = False, query_params: dict[str, list[str]] | None = None) -> bool:
+            token = (self.headers.get("X-Patchlens-Token") or "").strip()
+            if not token and allow_query and query_params:
+                token = (query_params.get("token") or [""])[0].strip()
+            if not token or not hmac.compare_digest(token, state.session_token):
+                self._send_json({"error": "missing or invalid session token"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def _add_security_headers(self, *, html_page: bool = False) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            if html_page:
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                    "connect-src 'self'; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                )
+
         def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self._add_security_headers()
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_text(self, text: str, content_type: str, status: int = HTTPStatus.OK) -> None:
+        def _send_text(
+            self,
+            text: str,
+            content_type: str,
+            status: int = HTTPStatus.OK,
+            *,
+            html_page: bool = False,
+        ) -> None:
             raw = text.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            self._add_security_headers(html_page=html_page)
             self.end_headers()
             self.wfile.write(raw)
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len:
+                length = 0
+            elif not raw_len.isdigit():
+                raise ValueError("invalid Content-Length")
+            else:
+                length = int(raw_len)
+            if length > MAX_BODY_BYTES:
+                raise _PayloadTooLarge(f"request body exceeds {MAX_BODY_BYTES} bytes")
             raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
             data = json.loads(raw)
             if not isinstance(data, dict):
@@ -512,11 +628,32 @@ def _make_handler(state: _WorkbenchState) -> type[BaseHTTPRequestHandler]:
             return data
 
         def do_GET(self) -> None:
+            if not self._check_host_and_origin():
+                return
+
             parsed_url = urlparse(self.path)
             path = parsed_url.path
 
             if path == "/":
-                self._send_text(_INDEX_HTML, "text/html; charset=utf-8")
+                rendered_html = _INDEX_HTML.replace("__PATCHLENS_TOKEN__", json.dumps(state.session_token))
+                self._send_text(rendered_html, "text/html; charset=utf-8", html_page=True)
+                return
+
+            if path == "/api/export":
+                qs = parse_qs(parsed_url.query)
+                if not self._check_token(allow_query=True, query_params=qs):
+                    return
+                fmt = (qs.get("format") or ["markdown"])[0]
+                if fmt not in {"markdown", "sarif", "json"}:
+                    self._send_json({"error": "unsupported format"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                bundle, _ = state.compute_bundle()
+                rendered = render_report(bundle, fmt=fmt)  # type: ignore[arg-type]
+                ctype = "text/markdown; charset=utf-8" if fmt == "markdown" else "application/json; charset=utf-8"
+                self._send_text(rendered, ctype)
+                return
+
+            if path.startswith("/api/") and not self._check_token():
                 return
 
             if path == "/api/review":
@@ -534,25 +671,23 @@ def _make_handler(state: _WorkbenchState) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"reviews": [asdict(r) for r in records]})
                 return
 
-            if path == "/api/export":
-                qs = parse_qs(parsed_url.query)
-                fmt = (qs.get("format") or ["markdown"])[0]
-                if fmt not in {"markdown", "sarif", "json"}:
-                    self._send_json({"error": "unsupported format"}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                bundle, _ = state.compute_bundle()
-                rendered = render_report(bundle, fmt=fmt)  # type: ignore[arg-type]
-                ctype = "text/markdown; charset=utf-8" if fmt == "markdown" else "application/json; charset=utf-8"
-                self._send_text(rendered, ctype)
-                return
-
             self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
+            if not self._check_host_and_origin():
+                return
+            if not self._check_token():
+                return
+
             path = urlparse(self.path).path
             if path == "/api/rescan":
                 _, payload = state.compute_bundle()
                 self._send_json(payload)
+                return
+
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if path in {"/api/notes", "/api/file-status"} and ctype != "application/json":
+                self._send_json({"error": "Content-Type must be application/json"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                 return
 
             if path == "/api/notes":
@@ -571,6 +706,8 @@ def _make_handler(state: _WorkbenchState) -> type[BaseHTTPRequestHandler]:
                         body=body,
                     )
                     self._send_json({"id": note_id}, status=HTTPStatus.CREATED)
+                except _PayloadTooLarge as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 except (ValueError, json.JSONDecodeError) as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
@@ -589,6 +726,8 @@ def _make_handler(state: _WorkbenchState) -> type[BaseHTTPRequestHandler]:
                         reviewed=reviewed,
                     )
                     self._send_json({"ok": True})
+                except _PayloadTooLarge as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 except (ValueError, json.JSONDecodeError) as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
@@ -596,13 +735,22 @@ def _make_handler(state: _WorkbenchState) -> type[BaseHTTPRequestHandler]:
             self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_DELETE(self) -> None:
+            if not self._check_host_and_origin():
+                return
+            if not self._check_token():
+                return
+
             path = urlparse(self.path).path
             if path.startswith("/api/notes/"):
                 tail = path[len("/api/notes/") :]
                 if not tail.isdigit():
                     self._send_json({"error": "invalid note id"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                deleted = state.store.delete_note(int(tail))
+                deleted = state.store.delete_note(
+                    int(tail),
+                    repo_path=str(state.repo_root),
+                    diff_target=state.diff_target,
+                )
                 status = HTTPStatus.OK if deleted else HTTPStatus.NOT_FOUND
                 self._send_json({"deleted": deleted}, status=status)
                 return
@@ -620,16 +768,25 @@ def create_ui_server(
     staged: bool = False,
     rev_range: str | None = None,
     profile_name: str | None = None,
+    allow_remote: bool = False,
 ) -> ThreadingHTTPServer:
+    norm_host = host.strip().lower()
+    if not allow_remote and norm_host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"refusing non-loopback UI bind host '{host}' without allow_remote=True (--allow-remote)"
+        )
     state = _WorkbenchState(
         repo_root=repo_root,
         config=config,
         staged=staged,
         rev_range=rev_range,
         profile_name=profile_name,
+        bind_host=host,
     )
     handler = _make_handler(state)
-    return ThreadingHTTPServer((host, port), handler)
+    server = ThreadingHTTPServer((host, port), handler)
+    server.session_token = state.session_token  # type: ignore[attr-defined]
+    return server
 
 
 def serve_ui(
@@ -642,6 +799,7 @@ def serve_ui(
     rev_range: str | None = None,
     profile_name: str | None = None,
     open_browser: bool = True,
+    allow_remote: bool = False,
     output_fn: Callable[[str], None] = print,
 ) -> int:
     server = create_ui_server(
@@ -652,6 +810,7 @@ def serve_ui(
         staged=staged,
         rev_range=rev_range,
         profile_name=profile_name,
+        allow_remote=allow_remote,
     )
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}/"

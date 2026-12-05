@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 from patchlens.heuristics import Finding
 from patchlens.llm_client import ReviewComment
+from patchlens.redactor import redact_snippet
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS reviews (
@@ -95,6 +96,12 @@ class HistoryStore:
         with closing(self._connect()) as conn:
             with conn:
                 conn.executescript(_SCHEMA_SQL)
+        if os.name != "nt":
+            try:
+                self.db_path.parent.chmod(0o700)
+                self.db_path.chmod(0o600)
+            except OSError:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -118,7 +125,13 @@ class HistoryStore:
         findings: Sequence[Finding],
         llm_comments: Sequence[ReviewComment],
     ) -> int:
-        findings_payload = json.dumps([asdict(f) for f in findings], ensure_ascii=False)
+        sanitized_findings = []
+        for f in findings:
+            item = asdict(f)
+            if item.get("snippet"):
+                item["snippet"] = redact_snippet(str(item["snippet"]))
+            sanitized_findings.append(item)
+        findings_payload = json.dumps(sanitized_findings, ensure_ascii=False)
         comments_payload = json.dumps([asdict(c) for c in llm_comments], ensure_ascii=False)
 
         with closing(self._connect()) as conn:
@@ -309,10 +322,25 @@ class HistoryStore:
             for r in rows
         ]
 
-    def delete_note(self, note_id: int) -> bool:
+    def delete_note(
+        self,
+        note_id: int,
+        *,
+        repo_path: str | None = None,
+        diff_target: str | None = None,
+    ) -> bool:
+        clauses = ["id = ?"]
+        params: list[Any] = [note_id]
+        if repo_path is not None:
+            clauses.append("repo_path = ?")
+            params.append(repo_path)
+        if diff_target is not None:
+            clauses.append("diff_target = ?")
+            params.append(diff_target)
+        sql = "DELETE FROM review_notes WHERE " + " AND ".join(clauses)
         with closing(self._connect()) as conn:
             with conn:
-                cursor = conn.execute("DELETE FROM review_notes WHERE id = ?", (note_id,))
+                cursor = conn.execute(sql, tuple(params))
                 return cursor.rowcount > 0
 
     def set_file_reviewed(
